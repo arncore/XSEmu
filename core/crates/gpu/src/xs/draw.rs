@@ -42,6 +42,9 @@ pub struct DrawState {
     pub stencil_back: Option<u32>,
     /// The depth-bounds test's range (`OMSetDepthBoundsX`), `None` while the title hasn't set one.
     pub depth_bounds: Option<[f32; 2]>,
+    /// The views a view-instanced pipeline draws (`SetViewInstanceMask`). Only such pipelines read it, and the Core
+    /// doesn't build them yet ([`super::graphics::Graphics::unbuilt`]), so it is kept for them and not set on the host.
+    pub view_instance_mask: u32,
     /// The index buffer at its host address.
     pub index: Option<D3D12_INDEX_BUFFER_VIEW>,
     /// Each input-assembler slot's V#, for `b1`: translated vertex programs fetch their own vertices.
@@ -72,6 +75,7 @@ impl Default for DrawState {
             sample_positions: None,
             stencil_back: None,
             depth_bounds: None,
+            view_instance_mask: 0,
             index: None,
             vertex_buffers: [[0; 4]; VERTEX_BUFFER_SLOTS as usize],
             applied: false,
@@ -239,6 +243,12 @@ unsafe extern "system" fn set_blend_factor(p: *mut Com<GraphicsList>, factor: *c
     // SAFETY: the title's four floats, or null for ones.
     let f = unsafe { factor.as_ref() }.copied().unwrap_or([1.0; 4]);
     rec(p).draw_state(|s| s.blend_factor = f);
+}
+
+/// `SetViewInstanceMask(mask)`: kept with the list's state for view-instanced pipelines.
+unsafe extern "system" fn set_view_instance_mask(p: *mut Com<GraphicsList>, mask: u32) {
+    let _scope = owner_scope(Owner::GpuObjects);
+    rec(p).draw_state(|s| s.view_instance_mask = mask);
 }
 
 unsafe extern "system" fn set_stencil_ref(p: *mut Com<GraphicsList>, stencil: u32) {
@@ -989,6 +999,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("RSSetScissorRects", set_scissors as *const () as usize),
         ("OMSetBlendFactor", set_blend_factor as *const () as usize),
         ("OMSetStencilRef", set_stencil_ref as *const () as usize),
+        ("SetViewInstanceMask", set_view_instance_mask as *const () as usize),
         ("OMSetDepthBoundsX", set_depth_bounds as *const () as usize),
         ("SetSamplePositions", set_sample_positions as *const () as usize),
         ("OMSetDepthBounds", set_depth_bounds as *const () as usize),

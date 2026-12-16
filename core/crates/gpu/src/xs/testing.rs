@@ -7694,6 +7694,24 @@ mod graphics {
         });
     }
 
+    /// `SetViewInstanceMask` keeps its mask with the list's draw state.
+    #[test]
+    fn the_view_instance_mask_is_kept_with_the_lists_state() {
+        let Some(d) = title_device() else { return };
+        super::resources::run(&d, super::resources::DIRECT, |l| {
+            let raw = l.as_raw();
+            let set: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "SetViewInstanceMask");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            assert_eq!(list.inner.rec().draw_state_now().view_instance_mask, 0);
+            // SAFETY: the method's shape.
+            unsafe { set(raw, 0b101) };
+            assert_eq!(list.inner.rec().draw_state_now().view_instance_mask, 0b101);
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// The PC's `OMSetDepthBounds` sets the same range as the console's `OMSetDepthBoundsX`, and
     /// `OMSetFrontAndBackStencilRef` keeps the back faces' reference apart only while it differs
     /// from the front's; a later `OMSetStencilRef` sets both again.
