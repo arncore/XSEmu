@@ -43,6 +43,8 @@ them (`987651c` is the last commit with both).
 2. Open `XSEmuLauncher/bin/XSEmuLauncher.exe`.
 3. Add a game folder. Quick Start recommends a runner for your GPU; install
    it, then launch the game from **Library**. **Runners** lists the others.
+   For runners that require mesh shaders, Quick Start checks Direct3D 12 on
+   Windows and falls back to the GPU name if the system cannot report support.
 
 Coming from 0.3.0: a game that was set to XSEmu Core now runs with your default runner, or the first
 runner you have installed; with none installed, Play asks you to pick one. Your settings stay as

@@ -261,7 +261,7 @@ Runners::Recommendation recommendation(Services& s)
 {
     const HardwareInfo& hw = s.hardware.info();
     return Runners::recommend(hw.gpuVendorId, hw.gpuName, hw.dedicatedVramBytes, hw.totalRamBytes,
-                              [&s](const QString& id) { return s.runners.isInstallable(id); }, {Runners::windowsBuild(), hw.gpuUploadHeaps});
+                              [&s](const QString& id) { return s.runners.isInstallable(id); }, {Runners::windowsBuild(), hw.gpuUploadHeaps, hw.meshShaders});
 }
 
 QString runtimeWarning(const RunnerSpec& spec)

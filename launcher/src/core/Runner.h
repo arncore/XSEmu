@@ -506,6 +506,7 @@ QString gpuUploadHeapsProblem(int windowsBuild, quint32 vendorId, const QString&
 struct PcFeatures {
     int windowsBuild = Runners::windowsBuild();
     GpuUploadHeaps uploadHeaps = GpuUploadHeaps::Unknown;
+    std::optional<bool> meshShaders = std::nullopt;
 };
 
 struct Recommendation {
@@ -526,12 +527,13 @@ Recommendation recommend(quint32 gpuVendorId, const QString& gpuName, quint64 vr
     const RunnerSpec::Vendor want = gpuVendorId == kVendorAmd      ? RunnerSpec::Vendor::Amd
                                     : gpuVendorId == kVendorNvidia ? RunnerSpec::Vendor::Nvidia
                                                                    : RunnerSpec::Vendor::Any;
+    const bool meshShaders = pc.meshShaders ? *pc.meshShaders : gpuRunsMeshShaders(gpuVendorId, gpuName);
     // A card with little VRAM runs the title only on a fork tuned down to fit it, so that budget
     // decides first and the vendor does not: a 4 GB Radeon gets the 4 GB fork, not the full-size one.
     for (const RunnerSpec& r : curated()) {
         if (r.recommendMaxVramBytes == 0 || vramBytes == 0 || vramBytes > r.recommendMaxVramBytes
             || (r.recommendMinVramBytes != 0 && vramBytes < r.recommendMinVramBytes)
-            || (r.recommendNeedsMeshShaders && !gpuRunsMeshShaders(gpuVendorId, gpuName))
+            || (r.recommendNeedsMeshShaders && !meshShaders)
             || (r.recommendFor != RunnerSpec::Vendor::Any && !r.recommendedFor(want))
             || ramBytes < r.recommendMinRamBytes || !installable(r.id))
             continue;
@@ -545,7 +547,7 @@ Recommendation recommend(quint32 gpuVendorId, const QString& gpuName, quint64 vr
         QString passedOver;
         for (const RunnerSpec& r : curated()) {
             if (!r.recommendedFor(want) || ramBytes < r.recommendMinRamBytes || !installable(r.id)
-                || (r.recommendNeedsMeshShaders && !gpuRunsMeshShaders(gpuVendorId, gpuName)))
+                || (r.recommendNeedsMeshShaders && !meshShaders))
                 continue;
             if (r.recommendNeedsGpuUploadHeaps) {
                 if (const QString problem = gpuUploadHeapsProblem(pc.windowsBuild, gpuVendorId, gpuName, pc.uploadHeaps); !problem.isEmpty()) {
