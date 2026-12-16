@@ -3413,10 +3413,14 @@ mod bindless {
             assert_eq!(e.offset as u64, (page - at) & !0xffff);
             assert_eq!(b.gpu_entry(page), e, "the GPU's copy matches");
         }
-        assert_eq!(b.lookup(at + 0x3_0000).srv, NONE, "past its end");
+        // Tests running beside this one make buffers too, and the host may place one right after
+        // this buffer or, once it's gone, where it was: the pages past its end and its own pages
+        // once dropped hold no entry of this buffer's, whatever else they hold.
+        let ours = b.lookup(at).srv;
+        assert_ne!(b.lookup(at + 0x3_0000).srv, ours, "past its end");
         drop(gpu_only);
-        assert_eq!(b.lookup(at).srv, NONE);
-        assert_eq!(b.gpu_entry(at).srv, NONE);
+        assert_ne!(b.lookup(at).srv, ours);
+        assert_ne!(b.gpu_entry(at).srv, ours);
 
         let up =
             resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
