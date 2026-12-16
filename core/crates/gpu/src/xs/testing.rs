@@ -7570,6 +7570,33 @@ mod graphics {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `SetSamplePositions` keeps the title's positions with the list's state, for every host list
+    /// the list is cut into, and zero samples go back to the standard positions.
+    #[test]
+    fn sample_positions_are_kept_with_the_lists_state() {
+        let Some(d) = title_device() else { return };
+        super::resources::run(&d, super::resources::DIRECT, |l| {
+            let raw = l.as_raw();
+            let set: unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_SAMPLE_POSITION) = call(raw, "SetSamplePositions");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            let positions = [D3D12_SAMPLE_POSITION { X: -4, Y: 4 }, D3D12_SAMPLE_POSITION { X: 4, Y: -4 }];
+            // SAFETY: the method's shape, two samples over one pixel.
+            unsafe { set(raw, 2, 1, positions.as_ptr()) };
+            let kept = list
+                .inner
+                .rec()
+                .draw_state_now()
+                .sample_positions
+                .map(|(s, p, v)| (s, p, v.iter().map(|q| (q.X, q.Y)).collect::<Vec<_>>()));
+            assert_eq!(kept, Some((2, 1, vec![(-4, 4), (4, -4)])));
+            // SAFETY: as above, back to the standard positions.
+            unsafe { set(raw, 0, 0, std::ptr::null()) };
+            assert!(list.inner.rec().draw_state_now().sample_positions.is_none());
+        });
+    }
+
     /// The PC's `OMSetDepthBounds` sets the same range as the console's `OMSetDepthBoundsX`, and
     /// `OMSetFrontAndBackStencilRef` keeps the back faces' reference apart only while it differs
     /// from the front's; a later `OMSetStencilRef` sets both again.

@@ -35,6 +35,9 @@ pub struct DrawState {
     pub topology: D3D_PRIMITIVE_TOPOLOGY,
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
+    /// The title's programmable sample positions (`SetSamplePositions`): samples per pixel, pixels, and each
+    /// position as D3D12 packs it (two signed 4-bit sixteenths); `None` for the standard positions.
+    pub sample_positions: Option<(u32, u32, Vec<D3D12_SAMPLE_POSITION>)>,
     /// The back faces' stencil reference where the title set one apart from the front's (`OMSetFrontAndBackStencilRef`).
     pub stencil_back: Option<u32>,
     /// The depth-bounds test's range (`OMSetDepthBoundsX`), `None` while the title hasn't set one.
@@ -66,6 +69,7 @@ impl Default for DrawState {
             topology: D3D_PRIMITIVE_TOPOLOGY(0),
             blend_factor: [1.0; 4],
             stencil_ref: 0,
+            sample_positions: None,
             stencil_back: None,
             depth_bounds: None,
             index: None,
@@ -94,6 +98,22 @@ impl DrawState {
             l.OMSetBlendFactor(Some(&self.blend_factor));
             l.OMSetStencilRef(self.stencil_ref);
             l.IASetIndexBuffer(self.index.as_ref().map(|v| v as *const _));
+        }
+        if let Some((samples, pixels, positions)) = &self.sample_positions {
+            match l.cast::<ID3D12GraphicsCommandList1>() {
+                Ok(l) if sample_positions_programmable(&l) => {
+                    // SAFETY: as above; `positions` holds `samples * pixels` entries.
+                    unsafe { l.SetSamplePositions(*samples, *pixels, positions.as_ptr()) };
+                }
+                _ => {
+                    let (samples, pixels) = (*samples, *pixels);
+                    failed(E_NOTIMPL, "ID3D12GraphicsCommandList::SetSamplePositions", || {
+                        format!(
+                            "{samples} samples over {pixels} pixels: the host has no programmable sample positions, so its draws use the standard ones"
+                        )
+                    });
+                }
+            }
         }
         if let Some(back) = self.stencil_back.filter(|&b| b != self.stencil_ref) {
             match l.cast::<ID3D12GraphicsCommandList8>() {
@@ -126,6 +146,24 @@ impl DrawState {
         self.applied = true;
         self.applied_expansion = expanded;
     }
+}
+
+/// Whether the host device takes programmable sample positions (`D3D12_OPTIONS2`, tier 1 or 2), asked once.
+fn sample_positions_programmable(l: &ID3D12GraphicsCommandList1) -> bool {
+    static TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TAKEN.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a recording host list's device, and a feature query into a struct of its size.
+        let asked = unsafe {
+            l.GetDevice(&mut device).is_ok()
+                && device.is_some_and(|d| {
+                    let out = (&raw mut options).cast();
+                    d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, out, size_of_val(&options) as u32).is_ok()
+                })
+        };
+        asked && options.ProgrammableSamplePositionsTier != D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED
+    })
 }
 
 /// Whether the host device takes separate front and back stencil references (`D3D12_OPTIONS14`), asked once.
@@ -225,6 +263,28 @@ unsafe extern "system" fn set_front_and_back_stencil_ref(p: *mut Com<GraphicsLis
 unsafe extern "system" fn set_depth_bounds(p: *mut Com<GraphicsList>, min: f32, max: f32) {
     let _scope = owner_scope(Owner::GpuObjects);
     rec(p).draw_state(|s| s.depth_bounds = Some([min, max]));
+}
+
+/// `SetSamplePositions(samples, pixels, positions)`: the PC's, kept with the list's state so every host list the
+/// list is cut into gets it; zero samples or pixels, or no positions, go back to the standard positions.
+unsafe extern "system" fn set_sample_positions(
+    p: *mut Com<GraphicsList>,
+    samples: u32,
+    pixels: u32,
+    positions: *const D3D12_SAMPLE_POSITION,
+) {
+    let _scope = owner_scope(Owner::GpuObjects);
+    let n = samples as usize * pixels as usize;
+    let kept = if n == 0 || positions.is_null() {
+        None
+    } else if n > 64 {
+        failed(E_INVALIDARG, "ID3D12GraphicsCommandList::SetSamplePositions", || format!("{samples} samples over {pixels} pixels"));
+        return;
+    } else {
+        // SAFETY: the title's `samples * pixels` positions.
+        Some((samples, pixels, unsafe { std::slice::from_raw_parts(positions, n) }.to_vec()))
+    };
+    rec(p).draw_state(|s| s.sample_positions = kept);
 }
 
 /// `OMSetSampleMaskX(mask)`: the host takes the sample mask from the pipeline only, so a mask that leaves samples out
@@ -930,6 +990,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("OMSetBlendFactor", set_blend_factor as *const () as usize),
         ("OMSetStencilRef", set_stencil_ref as *const () as usize),
         ("OMSetDepthBoundsX", set_depth_bounds as *const () as usize),
+        ("SetSamplePositions", set_sample_positions as *const () as usize),
         ("OMSetDepthBounds", set_depth_bounds as *const () as usize),
         ("OMSetFrontAndBackStencilRef", set_front_and_back_stencil_ref as *const () as usize),
         ("OMSetSampleMaskX", set_sample_mask as *const () as usize),
