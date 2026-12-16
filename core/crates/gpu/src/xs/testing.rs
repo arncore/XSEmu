@@ -4610,11 +4610,31 @@ mod device_family {
         // beside this one can hold back (a wait on a word holds its queue); the host won't unmap the view until then.
         assert!(dev.chunks.settle_all(Duration::from_secs(15)), "the queues finished their work");
         sections::remove(base, total);
-        // SAFETY: our view and section, no longer used.
-        unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }).unwrap();
-            CloseHandle(section).unwrap();
+        let started = std::time::Instant::now();
+        for attempt in 0..100 {
+            // SAFETY: our view, no longer used.
+            match unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) } {
+                Ok(()) => {
+                    eprintln!("SECTIONDIAG unmapped at attempt {attempt} after {:?}", started.elapsed());
+                    break;
+                }
+                Err(e) => {
+                    let mut info = MEMORY_BASIC_INFORMATION::default();
+                    // SAFETY: a query of our own address space.
+                    unsafe { VirtualQuery(Some(base as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                    eprintln!(
+                        "SECTIONDIAG attempt {attempt} {e}: state={:#x} type={:#x} alloc={:?} {}",
+                        info.State.0,
+                        info.Type.0,
+                        info.AllocationBase,
+                        dev.chunks.diag(base, total)
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
         }
+        // SAFETY: our section, no longer used.
+        unsafe { CloseHandle(section).unwrap() };
     }
 
     /// The work after a wait runs only once the word passes: 32 bits masked on a direct list, 64 on

@@ -489,6 +489,27 @@ impl Chunks {
     /// Waits up to `limit` for the GPU to finish the work every queue has been given so far, then releases what closed
     /// chunks left it: what was retired before this call is gone when it returns true. For tests that hand title memory
     /// back to the host themselves, which the host refuses while a heap opened on it lives.
+    /// Diagnostic: what is open over `[address, address + len)` and how much waits to retire.
+    #[cfg(test)]
+    pub fn diag(&self, address: u64, len: u64) -> String {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (source, w) in open.iter() {
+            let live = w.strong_count();
+            match source {
+                Source::Allocation(base) => {
+                    let size = w.upgrade().map_or(0, |c| c.size);
+                    if *base < address + len && base + size.max(1) > address {
+                        out.push(format!("alloc {base:#x}+{size:#x} strong={live}"));
+                    }
+                }
+                Source::Section(id, start) => out.push(format!("section id={id:#x} start={start:#x} strong={live}")),
+            }
+        }
+        let waiting = self.retired.waiting.lock().unwrap_or_else(|e| e.into_inner()).len();
+        format!("open=[{}] retiring={waiting}", out.join(", "))
+    }
+
     #[cfg(test)]
     pub fn settle_all(&self, limit: std::time::Duration) -> bool {
         let work = self.retired.queues.now();
