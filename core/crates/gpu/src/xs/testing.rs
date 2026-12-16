@@ -4865,6 +4865,101 @@ mod device_family {
         });
     }
 
+    /// A region of a multisampled target resolves into a region of a plain one, through the PC's
+    /// `ResolveSubresourceRegion`; the texels around it keep their colour, and a sampler-feedback mode fails by name.
+    #[test]
+    fn a_resolved_region_lands_where_it_is_asked_and_nowhere_else() {
+        let Some(d) = title_device() else { return };
+        let target = |samples| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let msaa = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(4), 0x4);
+        let plain = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(1), 0x4);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256 * 64), 0x400);
+        let (_h1, msaa_rtv) = super::resources::rtv_heap(&d);
+        let (_h2, plain_rtv) = super::resources::rtv_heap(&d);
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape, each texture's own view.
+        unsafe {
+            view(d.as_raw(), msaa.as_raw(), std::ptr::null(), msaa_rtv);
+            view(d.as_raw(), plain.as_raw(), std::ptr::null(), plain_rtv);
+        }
+        const SITE: &str = "ID3D12GraphicsCommandList::ResolveSubresourceRegion";
+        let refused = crate::xs::failures::count_here(SITE, E_NOTIMPL);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear: unsafe extern "system" fn(*mut c_void, u64, *const [f32; 4], u32, *const c_void) =
+                call(raw, "ClearRenderTargetView");
+            type Resolve = unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                *mut c_void,
+                u32,
+                *const windows::Win32::Foundation::RECT,
+                u32,
+                u32,
+            );
+            let resolve: Resolve = call(raw, "ResolveSubresourceRegion");
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(raw, "CopyTextureRegion");
+            let area = windows::Win32::Foundation::RECT { left: 8, top: 8, right: 24, bottom: 24 };
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+            // SAFETY: the methods' shapes, on the test's textures.
+            unsafe {
+                clear(raw, msaa_rtv, &[1.0, 0.0, 0.0, 1.0], 0, std::ptr::null());
+                clear(raw, plain_rtv, &[0.0, 0.0, 1.0, 1.0], 0, std::ptr::null());
+                transition(l, &msaa, 0x4, 0x2000);
+                transition(l, &plain, 0x4, 0x1000);
+                resolve(raw, plain.as_raw(), 0, 32, 40, msaa.as_raw(), 0, &area, format, D3D12_RESOLVE_MODE_AVERAGE.0 as u32);
+                resolve(raw, plain.as_raw(), 0, 0, 0, msaa.as_raw(), 0, &area, format, D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK.0 as u32);
+                transition(l, &plain, 0x1000, 0x800);
+                let src = Location { resource: plain.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 64,
+                        Height: 64,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+                copy(raw, &dst, 0, 0, 0, &src, std::ptr::null());
+            }
+        });
+        assert!(crate::xs::failures::count_here(SITE, E_NOTIMPL) > refused, "a sampler-feedback mode fails by name");
+        // SAFETY: a mapped readback buffer of 64 rows the GPU is done with.
+        let texels = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64 * 64) };
+        let (red, blue) = (0xff00_00ff_u32, 0xffff_0000_u32);
+        for y in 0..64 {
+            for x in 0..64 {
+                let inside = (32..48).contains(&x) && (40..56).contains(&y);
+                let want = if inside { red } else { blue };
+                assert_eq!(texels[y * 64 + x], want, "texel ({x}, {y})");
+            }
+        }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     fn fence_word(f: &Unknown) -> u64 {
         let get: unsafe extern "system" fn(*mut c_void) -> u64 = call(f.as_raw(), "GetGpuAddressX");
         // SAFETY: GetGpuAddressX's shape.
