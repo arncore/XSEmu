@@ -8303,6 +8303,169 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 
+    static TILES_SEEN: Mutex<Vec<Remap>> = Mutex::new(Vec::new());
+
+    fn record_tiles(batch: &[Remap]) -> Result<(), RemapError> {
+        TILES_SEEN.lock().unwrap().extend_from_slice(batch);
+        Ok(())
+    }
+
+    /// A reserved buffer has address space of its own, and the queue's tile mappings become page remaps into it: heap
+    /// tiles in a run, a repeated tile, no tile, skipped tiles, and another reserved buffer's tiles; a texture's tile
+    /// mappings fail by name.
+    #[test]
+    fn tile_mappings_remap_a_reserved_buffers_pages() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(d) = super::super::entry::tests::private_device() else { return };
+        type Reserved = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const crate::xs::abi::Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let make: Reserved = call(d.as_raw(), "CreateReservedResource");
+        let reserved = |desc: D3D12_RESOURCE_DESC| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateReservedResource's shape.
+            take(unsafe { make(d.as_raw(), &desc, 0, std::ptr::null(), &crate::xs::abi::IID_RESOURCE, &mut out) }, out)
+        };
+        let buffer = |tiles: u64| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: tiles * PAGE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let (a, b) = (reserved(buffer(8)), reserved(buffer(4)));
+        let res = |u: &Unknown| &unsafe { downcast::<crate::xs::resource::Resource>(u.as_raw()) }.unwrap().inner;
+        let (at_a, at_b) = (res(&a).address, res(&b).address);
+        assert!(at_a.is_multiple_of(PAGE) && res(&a).reserved_bytes() == Some(8 * PAGE), "its own pages");
+        assert!(at_b >= at_a + 8 * PAGE || at_b + 4 * PAGE <= at_a, "apart from the other's");
+
+        type Heap3 = unsafe extern "system" fn(*mut c_void, *const c_void, *const crate::xs::abi::Guid, *mut *mut c_void) -> Hresult;
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 8 * PAGE,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            ..Default::default()
+        };
+        let create_heap: Heap3 = call(d.as_raw(), "CreateHeap");
+        let mut out = std::ptr::null_mut();
+        // SAFETY: CreateHeap's shape.
+        let heap = take(unsafe { create_heap(d.as_raw(), (&raw const heap_desc).cast(), &crate::xs::abi::IID_HEAP, &mut out) }, out);
+        // SAFETY: a live heap of ours.
+        let h = unsafe { downcast::<crate::xs::pageables::Heap>(heap.as_raw()) }.unwrap().inner.address(0, 1).unwrap();
+
+        let q = queue(&d, 0);
+        type Update = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *const D3D12_TILED_RESOURCE_COORDINATE,
+            *const D3D12_TILE_REGION_SIZE,
+            *mut c_void,
+            u32,
+            *const u32,
+            *const u32,
+            *const u32,
+            u32,
+        ) -> Hresult;
+        type CopyTiles = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_TILED_RESOURCE_COORDINATE,
+            *mut c_void,
+            *const D3D12_TILED_RESOURCE_COORDINATE,
+            *const D3D12_TILE_REGION_SIZE,
+            u32,
+        ) -> Hresult;
+        let (update, copy): (Update, CopyTiles) = (call(q.as_raw(), "UpdateTileMappings"), call(q.as_raw(), "CopyTileMappings"));
+        *device(&d).remap.lock().unwrap() = record_tiles;
+        TILES_SEEN.lock().unwrap().clear();
+        let coord = |x| D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: 0, Z: 0, Subresource: 0 };
+        let size = |n| D3D12_TILE_REGION_SIZE { NumTiles: n, ..Default::default() };
+        // Tiles 1..8 of a: 2 from heap tile 3, 1 skipped, 2 of heap tile 5 repeated, 2 with no tile.
+        let (starts, sizes) = ([coord(1)], [size(7)]);
+        let (flags, offsets, counts) = ([0u32, 2, 4, 1], [3u32, 0, 5, 0], [2u32, 1, 2, 2]);
+        // SAFETY (all below): the methods' shapes, on the test's objects.
+        unsafe {
+            let hr = update(
+                q.as_raw(),
+                a.as_raw(),
+                1,
+                starts.as_ptr(),
+                sizes.as_ptr(),
+                heap.as_raw(),
+                4,
+                flags.as_ptr(),
+                offsets.as_ptr(),
+                counts.as_ptr(),
+                0,
+            );
+            assert_eq!(hr, S_OK);
+            assert_eq!(copy(q.as_raw(), b.as_raw(), &coord(0), a.as_raw(), &coord(1), &size(2), 0), S_OK);
+            assert_eq!(copy(q.as_raw(), b.as_raw(), &coord(3), a.as_raw(), &coord(0), &size(2), 0), E_INVALIDARG, "past b's end");
+            let past = [size(8)];
+            let hr = update(
+                q.as_raw(),
+                a.as_raw(),
+                1,
+                starts.as_ptr(),
+                past.as_ptr(),
+                heap.as_raw(),
+                1,
+                std::ptr::null(),
+                offsets.as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+            assert_eq!(hr, E_INVALIDARG, "a region past a's tiles");
+        }
+        assert_eq!(
+            *TILES_SEEN.lock().unwrap(),
+            [
+                Remap { at: at_a + PAGE, pages: 2, from: Source::Run(h + 3 * PAGE) },
+                Remap { at: at_a + 4 * PAGE, pages: 2, from: Source::Repeat(h + 5 * PAGE) },
+                Remap { at: at_a + 6 * PAGE, pages: 2, from: Source::Nothing },
+                Remap { at: at_b, pages: 2, from: Source::Run(at_a + PAGE) },
+            ]
+        );
+
+        let texture = reserved(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            ..Default::default()
+        });
+        // SAFETY: as above.
+        let hr = unsafe {
+            update(
+                q.as_raw(),
+                texture.as_raw(),
+                1,
+                starts.as_ptr(),
+                [size(1)].as_ptr(),
+                heap.as_raw(),
+                1,
+                std::ptr::null(),
+                offsets.as_ptr(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(hr, E_NOTIMPL, "a texture's tiles need its layout");
+        *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
+    }
+
     /// Under `gpu.queued_remaps` a remap returns once queued, so the title can open a wait before it from the CPU after
     /// the call, and it is applied before the queue's next signal.
     #[test]

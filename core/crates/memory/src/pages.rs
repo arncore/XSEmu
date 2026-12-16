@@ -119,6 +119,77 @@ pub fn remap(batch: &[Remap]) -> Result<(), RemapError> {
     result
 }
 
+/// Reserves `len` bytes of remappable title address space, 64 KiB pages with nothing mapped, and gives it back.
+#[derive(Clone, Copy)]
+pub struct Reserver {
+    pub reserve: fn(len: u64) -> u64,
+    pub release: fn(base: u64),
+}
+
+static RESERVER: OnceLock<Reserver> = OnceLock::new();
+
+/// Makes `reserver` the process's; the first one installed stays.
+pub fn install_reserver(reserver: Reserver) {
+    let _ = RESERVER.get_or_init(|| reserver);
+}
+
+/// Remappable address space: [`remap`] can map pages into it. Released when dropped.
+pub struct Reservation {
+    base: u64,
+    len: u64,
+    release: Option<fn(u64)>,
+    #[cfg(windows)]
+    _fallback: Option<crate::Region>,
+}
+
+impl Reservation {
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.base);
+        }
+    }
+}
+
+/// `len` bytes (a whole number of pages) of remappable address space from the installed reserver; with none (no
+/// title), plain reserved address space of the Core's own under `owner` on Windows, which nothing maps into.
+pub fn reserve(len: u64, owner: xsemu_telemetry::Owner) -> Option<Reservation> {
+    let len = len.max(1).div_ceil(PAGE) * PAGE;
+    match RESERVER.get() {
+        Some(r) => {
+            let base = (r.reserve)(len);
+            #[cfg(windows)]
+            let r = Reservation { base, len, release: Some(r.release), _fallback: None };
+            #[cfg(not(windows))]
+            let r = Reservation { base, len, release: Some(r.release) };
+            (base != 0).then_some(r)
+        }
+        #[cfg(windows)]
+        None => {
+            let region = crate::Region::reserve(None, usize::try_from(len).ok()?, owner).ok()?;
+            Some(Reservation { base: region.base(), len, release: None, _fallback: Some(region) })
+        }
+        #[cfg(not(windows))]
+        None => {
+            let _ = owner;
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

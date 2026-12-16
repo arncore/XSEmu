@@ -1278,6 +1278,8 @@ pub struct Resource {
     shadow: OnceLock<Option<Shadow>>,
     _charge: Option<Charge>,
     pub device: ComPtr<Device>,
+    /// For a reserved resource, the address space its tile mappings map pages into, released after the rest.
+    reservation: Option<xsemu_memory::pages::Reservation>,
 }
 
 /// A depth target's shadow: a texture of its typeless format and size that takes unordered access, which a depth
@@ -1710,7 +1712,28 @@ impl Resource {
             shadow: OnceLock::new(),
             _charge: charge,
             device,
+            reservation: None,
         }
+    }
+
+    /// A reserved resource (`CreateReservedResource`): placed at the start of `reservation`, its own address space with
+    /// no pages mapped, which the queue's tile mappings map pages into. It follows them as a resource placed on pages
+    /// the title maps later does, and keeps the reservation until it goes.
+    pub fn reserved_at(
+        device: ComPtr<Device>,
+        reservation: xsemu_memory::pages::Reservation,
+        desc: D3D12_RESOURCE_DESC,
+        state: u32,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+    ) -> windows::core::Result<Resource> {
+        let mut r = Self::placed_at(device, reservation.base(), desc, state, clear)?;
+        r.reservation = Some(reservation);
+        Ok(r)
+    }
+
+    /// The bytes of address space a reserved resource's tile mappings map into, from its address.
+    pub fn reserved_bytes(&self) -> Option<u64> {
+        self.reservation.as_ref().map(|r| r.len())
     }
 
     /// The host buffers holding bytes `[from, from + len)` of this resource, in order: each
