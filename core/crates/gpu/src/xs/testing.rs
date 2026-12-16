@@ -4960,6 +4960,48 @@ mod device_family {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `AtomicCopyBufferUINT` and `AtomicCopyBufferUINT64` copy one word each to where they are asked, with a
+    /// dependent resource passed along.
+    #[test]
+    fn atomic_copies_land_one_word_each() {
+        let Some(d) = title_device() else { return };
+        let src = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        // SAFETY: mapped buffers of 256 bytes each.
+        unsafe {
+            std::slice::from_raw_parts_mut(map(&src).cast::<u32>(), 64).iter_mut().enumerate().for_each(|(k, w)| *w = 0x1000 + k as u32);
+            std::ptr::write_bytes(map(&back), 0, 256);
+        }
+        type Atomic = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *mut c_void,
+            u64,
+            u32,
+            *const *mut c_void,
+            *const D3D12_SUBRESOURCE_RANGE_UINT64,
+        );
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let copy32: Atomic = call(raw, "AtomicCopyBufferUINT");
+            let copy64: Atomic = call(raw, "AtomicCopyBufferUINT64");
+            let deps = [src.as_raw()];
+            let ranges = [D3D12_SUBRESOURCE_RANGE_UINT64 { Subresource: 0, Range: D3D12_RANGE_UINT64 { Begin: 0, End: 256 } }];
+            // SAFETY: the methods' shapes, on the test's buffers.
+            unsafe {
+                copy32(raw, back.as_raw(), 16, src.as_raw(), 8, 0, std::ptr::null(), std::ptr::null());
+                copy64(raw, back.as_raw(), 32, src.as_raw(), 24, 1, deps.as_ptr(), ranges.as_ptr());
+            }
+        });
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert_eq!(got[4], 0x1002, "the 32-bit word from byte 8 at byte 16");
+        assert_eq!((got[8], got[9]), (0x1006, 0x1007), "the 64-bit word from byte 24 at byte 32");
+        assert!(got.iter().enumerate().filter(|(k, _)| ![4, 8, 9].contains(k)).all(|(_, &w)| w == 0), "nothing else: {got:?}");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     fn fence_word(f: &Unknown) -> u64 {
         let get: unsafe extern "system" fn(*mut c_void) -> u64 = call(f.as_raw(), "GetGpuAddressX");
         // SAFETY: GetGpuAddressX's shape.
