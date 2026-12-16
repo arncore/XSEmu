@@ -31,6 +31,23 @@ fn take(hr: Hresult, out: *mut c_void) -> Unknown {
     unsafe { Unknown::from_raw(out) }.unwrap()
 }
 
+/// Unmaps a view of title memory a test made, retrying while the host refuses with
+/// `ERROR_INVALID_PARAMETER`: once the Core has released every heap it opened on the memory, the
+/// driver still lets go of the pages a little later on a thread of its own (about 100 ms seen on an
+/// RTX 3090), and until then the host refuses to unmap them.
+pub fn unmap_retrying(unmap: impl Fn() -> windows::core::Result<()>) {
+    let start = std::time::Instant::now();
+    loop {
+        match unmap() {
+            Ok(()) => return,
+            Err(e) if e.code() == windows::core::HRESULT::from_win32(87) && start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("the view didn't unmap: {e}"),
+        }
+    }
+}
+
 pub fn queue(d: &Unknown, kind: u32) -> Unknown {
     let desc: [u32; 4] = [kind, 0, 0, 0];
     let f: Create3 = call(d.as_raw(), "CreateCommandQueueX");
@@ -2255,7 +2272,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2382,7 +2399,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2495,7 +2512,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2648,7 +2665,9 @@ mod resources {
         unsafe {
             for i in 0..4 {
                 let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
-                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+                super::unmap_retrying(|| {
+                    UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0))
+                });
             }
             CloseHandle(section).unwrap();
         }
@@ -2859,7 +2878,9 @@ mod resources {
         unsafe {
             for i in 0..4 {
                 let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
-                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+                super::unmap_retrying(|| {
+                    UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0))
+                });
             }
             CloseHandle(section).unwrap();
         }
@@ -4612,7 +4633,7 @@ mod device_family {
         sections::remove(base, total);
         // SAFETY: our view and section, no longer used.
         unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }).unwrap();
+            super::unmap_retrying(|| UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }));
             CloseHandle(section).unwrap();
         }
     }
@@ -6473,8 +6494,9 @@ mod compute {
         sections::remove(base, TOTAL as u64);
         // SAFETY: our view and section, which nothing uses any more.
         unsafe {
-            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-                .unwrap();
+            super::unmap_retrying(|| {
+                UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+            });
             CloseHandle(section).unwrap();
             let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
