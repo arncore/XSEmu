@@ -5002,6 +5002,32 @@ mod device_family {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// The console's scheduling, binning, prefetch and hierarchical-stencil hints are answered, as nothing, and the list
+    /// still records and runs.
+    #[test]
+    fn the_consoles_gpu_hints_record_as_nothing() {
+        let Some(d) = title_device() else { return };
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            for name in [
+                "SetGraphicsShaderLimitsX",
+                "SetComputeShaderLimitsX",
+                "SetDeferredPrimitiveBatchBinningX",
+                "DeferredPrimitiveBreakBatchX",
+                "PrefetchMemoryX",
+                "PrefetchPipelineStateX",
+                "SetHiStencilControlX",
+                "SetHiStencilStateX",
+                "NopX",
+            ] {
+                let hint: unsafe extern "system" fn(*mut c_void, u64, u64, u64) -> u64 = call(raw, name);
+                // SAFETY: a method that reads none of its arguments.
+                assert_eq!(unsafe { hint(raw, 0, 0, 0) }, 0, "{name}");
+            }
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// A render pass clears its 4x target as its beginning access asks and resolves it into a plain one at its end:
     /// the plain texture reads back as the clear colour everywhere.
     #[test]
