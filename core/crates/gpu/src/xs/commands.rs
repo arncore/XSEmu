@@ -645,6 +645,72 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
     rec(p).probe("CopyBufferRegion");
 }
 
+/// `CopyTiles(tiled resource, start, size, buffer, buffer offset, flags)`: a reserved resource's tiles copied to or
+/// from a buffer, 64 KiB a tile in the region's order, with the buffer's bytes in a row. `flags` says which way:
+/// `LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE` (1) or `SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER` (2), exactly one of
+/// them; `NO_HAZARD` (4) is a hint. A reserved buffer's tiles are its own bytes, so the copy is a buffer copy. A
+/// texture's tiles are pages of title memory the fill reads its texels from, which a GPU copy into them would pass
+/// by, so a texture fails by name.
+unsafe extern "system" fn copy_tiles<T: List>(
+    p: *mut Com<T>,
+    tiled: *mut c_void,
+    start: *const D3D12_TILED_RESOURCE_COORDINATE,
+    size: *const D3D12_TILE_REGION_SIZE,
+    buffer: *mut c_void,
+    offset: u64,
+    flags: u32,
+) {
+    const SITE: &str = "ID3D12GraphicsCommandList::CopyTiles";
+    const TO_TILES: u32 = 1;
+    const TO_BUFFER: u32 = 2;
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
+    let fail = |hr: i32, why: String| {
+        failures::failed(hr, SITE, || why);
+    };
+    let (Some(t), Some(b)) = (resource(tiled), resource(buffer)) else {
+        return fail(E_INVALIDARG, format!("{tiled:?} or {buffer:?} isn't one of the Core's resources"));
+    };
+    let tiles = match super::queue::Tiles::of(t) {
+        Ok(tiles) => tiles,
+        Err((hr, why)) => return fail(hr, why),
+    };
+    if tiles.is_texture() {
+        return fail(E_NOTIMPL, format!("a texture at {:#x}: its tiles are title memory the fill reads", t.address));
+    }
+    if b.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return fail(E_INVALIDARG, format!("the linear side at {:#x} isn't a buffer", b.address));
+    }
+    let to_tiles = match flags & (TO_TILES | TO_BUFFER) {
+        TO_TILES => true,
+        TO_BUFFER => false,
+        _ => return fail(E_INVALIDARG, format!("flags {flags:#x}: one direction, not {}", if flags & 3 == 0 { "none" } else { "both" })),
+    };
+    // SAFETY: the title's coordinate and size, or null.
+    let (start, size) = unsafe { (start.as_ref().copied(), size.as_ref().copied()) };
+    let Some(size) = size else { return fail(E_INVALIDARG, "a null size".into()) };
+    let pages = match tiles.region(start, Some(size), false) {
+        Ok(pages) => pages,
+        Err(why) => return fail(E_INVALIDARG, why),
+    };
+    let bytes = pages.len() as u64 * super::pages::PAGE;
+    if offset.checked_add(bytes).is_none_or(|end| end > b.desc.Width) {
+        return fail(E_INVALIDARG, format!("{bytes:#x} bytes at {offset:#x} run past the buffer's {:#x}", b.desc.Width));
+    }
+    // A buffer's tiles in a region are its pages in a row.
+    let Some(&first) = pages.first() else { return };
+    let copies = if to_tiles { buffer_copies(t, first, b, offset, bytes) } else { buffer_copies(b, offset, t, first, bytes) };
+    if copies.iter().map(|c| c.4).sum::<u64>() != bytes {
+        return fail(E_NOTIMPL, format!("{bytes:#x} bytes of tiles from {first:#x}: some have no page mapped"));
+    }
+    rec(p).record_as(super::call_times::Kind::Copy, |l| {
+        for (d, d_at, s, s_at, n) in &copies {
+            // SAFETY: live host buffers.
+            unsafe { l.CopyBufferRegion(d, *d_at, s, *s_at, *n) };
+        }
+    });
+    rec(p).probe("CopyTiles");
+}
+
 /// `AtomicCopyBufferUINT(dst, dst offset, src, src offset, dependencies, resources, ranges)` and its 64-bit twin:
 /// the PC's on `ID3D12GraphicsCommandList1`, on the host buffers the title's bytes are in. The dependent resources are
 /// passed as their host resources, with the title's ranges. A word that isn't in one host buffer on either side, or a
@@ -1569,6 +1635,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("Wait32BitValueX", wait32::<GraphicsList> as *const () as usize),
         ("Wait64BitValueX", wait64::<GraphicsList> as *const () as usize),
         ("CopyMemoryToMemoryX", copy_memory::<GraphicsList> as *const () as usize),
+        ("CopyTiles", copy_tiles::<GraphicsList> as *const () as usize),
         ("FillMemoryWith32BitValueX", fill32::<GraphicsList> as *const () as usize),
         ("FillMemoryWith64BitValueX", fill64 as *const () as usize),
         ("FillMemoryWith128BitValueX", fill128 as *const () as usize),
@@ -1596,6 +1663,7 @@ pub fn dma() -> Vec<(&'static str, usize)> {
         ("Write64BitValueBottomOfPipeX", write64_bottom::<DmaList> as *const () as usize),
         ("Wait64BitValueX", wait64::<DmaList> as *const () as usize),
         ("CopyMemoryToMemoryX", copy_memory::<DmaList> as *const () as usize),
+        ("CopyTiles", copy_tiles::<DmaList> as *const () as usize),
         ("FillMemoryWith32BitValueX", fill32::<DmaList> as *const () as usize),
     ]
     .into_iter()
