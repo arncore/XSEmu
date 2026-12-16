@@ -486,6 +486,23 @@ impl Chunks {
         self.retired.settle();
     }
 
+    /// Waits up to `limit` for the GPU to finish the work every queue has been given so far, then releases what closed
+    /// chunks left it: what was retired before this call is gone when it returns true. For tests that hand title memory
+    /// back to the host themselves, which the host refuses while a heap opened on it lives.
+    #[cfg(test)]
+    pub fn settle_all(&self, limit: std::time::Duration) -> bool {
+        let work = self.retired.queues.now();
+        let start = std::time::Instant::now();
+        while !finished(&work) {
+            if start.elapsed() > limit {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.retired.settle();
+        true
+    }
+
     /// Keeps the 64 KiB pages under `[address, address + len)` in the directory for a placed raw buffer view, as
     /// whatever is mapped there, from now on: no resource is made for it. Pages a raw view named before are left as they
     /// are, as they follow their mapping on their own, but for those with nothing mapped when last taken, taken again.
