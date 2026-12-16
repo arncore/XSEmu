@@ -4606,6 +4606,9 @@ mod device_family {
         assert_eq!(dev.bindless.lookup(page), unmapped, "out of the directory once neither holds it");
 
         drop((first, across, again, last));
+        // The windows' heaps go once the GPU is done with the work every queue had when they closed, which a test
+        // beside this one can hold back (a wait on a word holds its queue); the host won't unmap the view until then.
+        assert!(dev.chunks.settle_all(Duration::from_secs(15)), "the queues finished their work");
         sections::remove(base, total);
         // SAFETY: our view and section, no longer used.
         unsafe {
