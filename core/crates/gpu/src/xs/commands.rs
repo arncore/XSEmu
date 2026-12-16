@@ -1541,6 +1541,17 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("StartCountersX", ignored as *const () as usize),
         ("SampleCountersX", ignored as *const () as usize),
         ("StopCountersX", ignored as *const () as usize),
+        // Scheduling, binning, prefetch and hierarchical-stencil hints: they change how fast the console's GPU does
+        // the work, never what it writes, and the host driver makes its own choices.
+        ("SetGraphicsShaderLimitsX", ignored as *const () as usize),
+        ("SetComputeShaderLimitsX", ignored as *const () as usize),
+        ("SetDeferredPrimitiveBatchBinningX", ignored as *const () as usize),
+        ("DeferredPrimitiveBreakBatchX", ignored as *const () as usize),
+        ("PrefetchMemoryX", ignored as *const () as usize),
+        ("PrefetchPipelineStateX", ignored as *const () as usize),
+        ("SetHiStencilControlX", ignored as *const () as usize),
+        ("SetHiStencilStateX", ignored as *const () as usize),
+        ("NopX", ignored as *const () as usize),
         ("Write32BitValueBottomOfPipeX", write32_bottom::<GraphicsList> as *const () as usize),
         ("WriteBufferImmediate", write_buffer_immediate as *const () as usize),
         ("Write64BitValueBottomOfPipeX", write64_bottom::<GraphicsList> as *const () as usize),
