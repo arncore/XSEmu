@@ -15,6 +15,7 @@
 mod addresses;
 mod element;
 mod pattern;
+mod reserved;
 mod tiled;
 mod volume;
 
@@ -26,6 +27,7 @@ mod tests;
 pub use addresses::{MipAddresses, Terms};
 pub use depth::DepthStencil;
 pub use pattern::SwizzlePatternInfo;
+pub use reserved::{TileAt, Tiling};
 pub use surface::{Coordinate, Element, Hardware, Surface};
 
 /// `HRESULT`s the layout functions return.
