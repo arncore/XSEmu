@@ -4425,6 +4425,35 @@ mod device_family {
         assert_eq!(got, [0x11, 0x2222_0000_3333, 0x44, 0x5555_0000_6666, 0x77, 0x8888_0000_9999]);
     }
 
+    /// The PC's `WriteBufferImmediate` writes each of its words like the console's labels, in any
+    /// mode and with no modes given; a mode D3D12 doesn't have writes nothing.
+    #[test]
+    fn write_buffer_immediate_writes_each_word() {
+        let Some(d) = title_device() else { return };
+        let words = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(64), 0x400);
+        let at = gpu_address(&words);
+        // SAFETY: a mapped readback buffer of 64 bytes, which the GPU writes none of yet.
+        unsafe { std::ptr::write_bytes(map(&words), 0, 64) };
+        type Immediate = unsafe extern "system" fn(*mut c_void, u32, *const [u64; 2], *const u32);
+        // `D3D12_WRITEBUFFERIMMEDIATE_PARAMETER`: the address, then the value in the low half of the next 8 bytes.
+        let param = |dest: u64, value: u32| [dest, u64::from(value)];
+        run(&d, DIRECT, |l| {
+            let w: Immediate = call(l.as_raw(), "WriteBufferImmediate");
+            let three = [param(at, 0x11), param(at + 4, 0x22), param(at + 8, 0x33)];
+            let modes = [0u32, 1, 2];
+            let bad = [param(at + 16, 0x44)];
+            // SAFETY: the method's shape, into our buffer.
+            unsafe {
+                w(l.as_raw(), 3, three.as_ptr(), modes.as_ptr());
+                w(l.as_raw(), 1, [param(at + 12, 0x55)].as_ptr(), std::ptr::null());
+                w(l.as_raw(), 1, bad.as_ptr(), [7u32].as_ptr());
+            }
+        });
+        // SAFETY: a mapped readback buffer of five dwords.
+        let got = unsafe { std::slice::from_raw_parts(map(&words).cast::<u32>(), 5) };
+        assert_eq!(got, [0x11, 0x22, 0x33, 0x55, 0], "each word, and none for a mode D3D12 doesn't have");
+    }
+
     /// A GPU timestamp flag writes the GPU's timestamp instead of the value, in either encoding; the
     /// system clock's flags, and flags that ask for two things, write nothing.
     #[test]
