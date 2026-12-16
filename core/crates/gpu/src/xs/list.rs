@@ -171,6 +171,24 @@ impl Recorder {
         }
     }
 
+    /// `ClearState(pipeline)`: the list's state goes back to what `Reset` leaves, with `pipeline` set, while its
+    /// recorded work stays. The host list is cut, so the next one starts from the PC's defaults too (the host's own
+    /// `ClearState` would also clear the heaps and root signatures the Core sets).
+    pub fn clear_state(&self, pipeline: Option<ComPtr<PipelineState>>) -> windows::core::Result<()> {
+        {
+            let mut r = self.lock();
+            if r.current.is_none() {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(E_FAIL)));
+            }
+            r.roots = Roots::default();
+            r.pipeline = pipeline;
+            r.draw = DrawState::default();
+            r.predication = None;
+            r.shading = None;
+        }
+        self.boundary(|_| {})
+    }
+
     pub fn close(&self) -> Hresult {
         let mut r = self.lock();
         let Some(mut segment) = r.current.take() else { return E_FAIL };
@@ -1209,6 +1227,7 @@ impl Class for GraphicsList {
     fn methods() -> Vec<(&'static str, usize)> {
         let mut m = shared::<GraphicsList>();
         m.push(("ResetX", reset_x as *const () as usize));
+        m.push(("ClearState", clear_state as *const () as usize));
         m.extend(super::commands::graphics());
         m.extend(super::barrier::graphics());
         m.extend(super::arguments::graphics());
@@ -1300,6 +1319,16 @@ unsafe extern "system" fn reset<T: List>(p: *mut Com<T>, allocator: *mut c_void,
     })();
     // SAFETY: the title's inputs, read only to describe a failure.
     super::failures::failed(hr, "command list::Reset", || format!("p = {:?}, allocator = {:?}, pipeline = {:?}", p, allocator, pipeline))
+}
+
+/// `ClearState(pipeline)`: the list's state back to its defaults, with the Core's `pipeline` set (none for null).
+unsafe extern "system" fn clear_state(p: *mut Com<GraphicsList>, pipeline: *mut c_void) {
+    // SAFETY: the title's pipeline pointer, or null.
+    let hr = match unsafe { initial_pipeline(pipeline) } {
+        Ok(pipeline) => rec(p).clear_state(pipeline).map_or_else(|e| e.code().0, |()| S_OK),
+        Err(()) => E_INVALIDARG,
+    };
+    super::failures::failed(hr, "command list::ClearState", || format!("p = {p:?}, pipeline = {pipeline:?}"));
 }
 
 /// A list's initial pipeline: none for null, `Err` for a pointer that isn't one of the Core's pipelines.
