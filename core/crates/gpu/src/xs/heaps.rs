@@ -1033,6 +1033,12 @@ impl Bindless {
         self.lock().pairs.len()
     }
 
+    /// Whether the console slot with remap entry `index` holds a host view pair of its own.
+    #[cfg(test)]
+    pub fn holds_pair(&self, index: u32) -> bool {
+        self.lock().pairs.contains_key(&index)
+    }
+
     /// Points the remap entry of the console sampler slot at `address` at a host sampler made
     /// from `words`, its bytes, sharing one per distinct S#. Nothing for an address in no
     /// shader-visible sampler heap.
