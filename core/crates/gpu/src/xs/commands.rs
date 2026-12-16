@@ -474,7 +474,7 @@ pub(super) fn buffer_states(kind: Kind, count: u32, list: *const Barrier) -> Vec
 }
 
 /// `ResourceBarrier` returns the console's "barrier actions" (u64): none to report.
-unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
+pub(super) unsafe extern "system" fn resource_barrier<T: List>(p: *mut Com<T>, count: u32, list: *const Barrier) -> u64 {
     let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Barrier);
     let _scope = owner_scope(Owner::GpuObjects);
     let mut b = barriers(count, list);
@@ -504,7 +504,13 @@ fn unknown_view(what: &str, handle: u64, kind: u32) {
     eprintln!("xsemu-core: d3d12_xs: {what} on a descriptor at {handle:#x} that holds no live view; skipped");
 }
 
-unsafe extern "system" fn clear_rtv(p: *mut Com<GraphicsList>, handle: u64, color: *const [f32; 4], count: u32, list: *const RECT) {
+pub(super) unsafe extern "system" fn clear_rtv(
+    p: *mut Com<GraphicsList>,
+    handle: u64,
+    color: *const [f32; 4],
+    count: u32,
+    list: *const RECT,
+) {
     let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Clear);
     // SAFETY: a render target view descriptor in title memory.
     let Some((r, h)) = (unsafe { host_view(handle, RTV) }) else { return unknown_view("ClearRenderTargetView", handle, RTV) };
@@ -594,7 +600,7 @@ unsafe extern "system" fn clear_uav_float(
     rec(p).probe("ClearUnorderedAccessViewFloat");
 }
 
-unsafe extern "system" fn clear_dsv(
+pub(super) unsafe extern "system" fn clear_dsv(
     p: *mut Com<GraphicsList>,
     handle: u64,
     flags: u32,
@@ -1460,7 +1466,7 @@ unsafe extern "system" fn resolve_subresource(
 /// `ID3D12GraphicsCommandList1`, with the same modes. A null area resolves the whole subresource. The sampler-feedback
 /// modes need feedback maps, which the Core doesn't make, so they are failed and logged.
 #[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn resolve_subresource_region(
+pub(super) unsafe extern "system" fn resolve_subresource_region(
     p: *mut Com<GraphicsList>,
     dst: *mut c_void,
     dst_sub: u32,

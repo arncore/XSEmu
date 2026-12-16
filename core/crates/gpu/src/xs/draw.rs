@@ -319,7 +319,7 @@ fn view(site: &'static str, handle: u64, kind: u32) -> Option<D3D12_CPU_DESCRIPT
     found
 }
 
-unsafe extern "system" fn set_render_targets(
+pub(super) unsafe extern "system" fn set_render_targets(
     p: *mut Com<GraphicsList>,
     count: u32,
     targets: *const u64,
