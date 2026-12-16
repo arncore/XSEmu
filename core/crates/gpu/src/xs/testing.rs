@@ -31,6 +31,23 @@ fn take(hr: Hresult, out: *mut c_void) -> Unknown {
     unsafe { Unknown::from_raw(out) }.unwrap()
 }
 
+/// Unmaps a view of title memory a test made, retrying while the host refuses with
+/// `ERROR_INVALID_PARAMETER`: once the Core has released every heap it opened on the memory, the
+/// driver still lets go of the pages a little later on a thread of its own (about 100 ms seen on an
+/// RTX 3090), and until then the host refuses to unmap them.
+pub fn unmap_retrying(unmap: impl Fn() -> windows::core::Result<()>) {
+    let start = std::time::Instant::now();
+    loop {
+        match unmap() {
+            Ok(()) => return,
+            Err(e) if e.code() == windows::core::HRESULT::from_win32(87) && start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("the view didn't unmap: {e}"),
+        }
+    }
+}
+
 pub fn queue(d: &Unknown, kind: u32) -> Unknown {
     let desc: [u32; 4] = [kind, 0, 0, 0];
     let f: Create3 = call(d.as_raw(), "CreateCommandQueueX");
@@ -2255,7 +2272,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2382,7 +2399,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2495,7 +2512,7 @@ mod resources {
             sections::remove(piece(i), PIECE as u64);
             let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: piece(i) as *mut c_void };
             // SAFETY: our view, put back as a placeholder.
-            unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER).unwrap() };
+            unmap_retrying(|| unsafe { UnmapViewOfFile2(GetCurrentProcess(), at, MEM_PRESERVE_PLACEHOLDER) });
         };
         view(0, 0);
         view(1, PIECE);
@@ -2648,7 +2665,9 @@ mod resources {
         unsafe {
             for i in 0..4 {
                 let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
-                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+                super::unmap_retrying(|| {
+                    UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0))
+                });
             }
             CloseHandle(section).unwrap();
         }
@@ -2859,7 +2878,9 @@ mod resources {
         unsafe {
             for i in 0..4 {
                 let at = MEMORY_MAPPED_VIEW_ADDRESS { Value: (base as usize + i * PIECE) as *mut c_void };
-                UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0)).unwrap();
+                super::unmap_retrying(|| {
+                    UnmapViewOfFile2(windows::Win32::System::Threading::GetCurrentProcess(), at, UNMAP_VIEW_OF_FILE_FLAGS(0))
+                });
             }
             CloseHandle(section).unwrap();
         }
@@ -3031,19 +3052,6 @@ mod resources {
         // SAFETY: SetFrameIntervalX's shape: 30 Hz, one interval to the screen.
         assert_eq!(unsafe { set(d.as_raw(), std::ptr::null_mut(), 33_333, 1, 0) }, crate::xs::com::S_FALSE);
         let wait: WaitFrame = call(d.as_raw(), "WaitFrameEventX");
-        let mut tokens = Vec::new();
-        let mut times = Vec::new();
-        for _ in 0..5 {
-            let mut token = 0u64;
-            // SAFETY: WaitFrameEventX's shape: the origin, one second at most.
-            assert_eq!(unsafe { wait(d.as_raw(), 0, 1000, std::ptr::null(), 0, &mut token) }, S_OK);
-            tokens.push(token);
-            times.push(std::time::Instant::now());
-        }
-        assert!(tokens.windows(2).all(|w| w[1] > w[0]), "a new token each origin: {tokens:?}");
-        let mean = times[4].duration_since(times[1]).as_secs_f64() / 3.0 * 1000.0;
-        assert!((25.0..45.0).contains(&mean), "origins {mean:.1} ms apart at 30 Hz");
-        let token = *tokens.last().unwrap();
 
         let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0x4);
         let (_heap, rtv) = rtv_heap(&d);
@@ -3059,6 +3067,23 @@ mod resources {
         transition(&l, &rt, 0x4, STATE_PRESENT);
         assert_eq!(close(&l), S_OK);
         execute(&q, &[&l]);
+
+        // The token is taken last, just before PresentX: the pacer keeps statistics for its last
+        // HISTORY frames only (about half a second at 30 Hz), and the setup above can take longer
+        // than that on a loaded machine, which would age the frame out before the test asks.
+        let mut tokens = Vec::new();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut token = 0u64;
+            // SAFETY: WaitFrameEventX's shape: the origin, one second at most.
+            assert_eq!(unsafe { wait(d.as_raw(), 0, 1000, std::ptr::null(), 0, &mut token) }, S_OK);
+            tokens.push(token);
+            times.push(std::time::Instant::now());
+        }
+        assert!(tokens.windows(2).all(|w| w[1] > w[0]), "a new token each origin: {tokens:?}");
+        let mean = times[4].duration_since(times[1]).as_secs_f64() / 3.0 * 1000.0;
+        assert!((25.0..45.0).contains(&mean), "origins {mean:.1} ms apart at 30 Hz");
+        let token = *tokens.last().unwrap();
         let resources = [rt.as_raw()];
         let plane = PlaneParams {
             token,
@@ -3388,10 +3413,14 @@ mod bindless {
             assert_eq!(e.offset as u64, (page - at) & !0xffff);
             assert_eq!(b.gpu_entry(page), e, "the GPU's copy matches");
         }
-        assert_eq!(b.lookup(at + 0x3_0000).srv, NONE, "past its end");
+        // Tests running beside this one make buffers too, and the host may place one right after
+        // this buffer or, once it's gone, where it was: the pages past its end and its own pages
+        // once dropped hold no entry of this buffer's, whatever else they hold.
+        let ours = b.lookup(at).srv;
+        assert_ne!(b.lookup(at + 0x3_0000).srv, ours, "past its end");
         drop(gpu_only);
-        assert_eq!(b.lookup(at).srv, NONE);
-        assert_eq!(b.gpu_entry(at).srv, NONE);
+        assert_ne!(b.lookup(at).srv, ours);
+        assert_ne!(b.gpu_entry(at).srv, ours);
 
         let up =
             resources::committed(&d, windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD, &resources::buffer(0x1_0000), 0xac3);
@@ -4523,7 +4552,22 @@ mod device_family {
             return;
         };
         assert_eq!(into, 0x100);
-        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x1_8000), Some(region.base()));
+        // Any release in the process (another test's, run in parallel) makes the open chunks answer
+        // nothing until they are asked again, as a title's own release would. So each answer is
+        // checked only when no release came between the open that confirmed the chunk and the
+        // answer; otherwise the chunk is asked again.
+        let holding_after_open = |at: u64| {
+            for _ in 0..100 {
+                let before = xsemu_memory::releases();
+                dev.chunks.open(&dev.gpu.device, &dev.bindless, at, 8).unwrap();
+                let holding = dev.chunks.allocation_holding(region.base() + 0x1_8000);
+                if xsemu_memory::releases() == before {
+                    return holding;
+                }
+            }
+            panic!("releases elsewhere never paused long enough to ask");
+        };
+        assert_eq!(holding_after_open(region.base() + 0x100), Some(region.base()));
         let (again, at) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x1_8000, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&chunk, &again), "the same chunk");
         assert_eq!(at, 0x1_8000);
@@ -4532,7 +4576,7 @@ mod device_family {
         assert_eq!(dev.chunks.allocation_holding(region.base() + 0x100), None, "after a release, until asked again");
         let (third, _) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x100, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&chunk, &third), "still the same allocation");
-        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x1_8000), Some(region.base()));
+        assert_eq!(holding_after_open(region.base() + 0x100), Some(region.base()));
         drop((chunk, again, third));
         assert_eq!(dev.chunks.allocation_holding(region.base()), None, "a closed chunk");
     }
@@ -4587,10 +4631,13 @@ mod device_family {
         assert_eq!(dev.bindless.lookup(page), unmapped, "out of the directory once neither holds it");
 
         drop((first, across, again, last));
+        // The windows' heaps go once the GPU is done with the work every queue had when they closed, which a test
+        // beside this one can hold back (a wait on a word holds its queue); the host won't unmap the view until then.
+        assert!(dev.chunks.settle_all(Duration::from_secs(15)), "the queues finished their work");
         sections::remove(base, total);
         // SAFETY: our view and section, no longer used.
         unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }).unwrap();
+            super::unmap_retrying(|| UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }));
             CloseHandle(section).unwrap();
         }
     }
@@ -6451,8 +6498,9 @@ mod compute {
         sections::remove(base, TOTAL as u64);
         // SAFETY: our view and section, which nothing uses any more.
         unsafe {
-            UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
-                .unwrap();
+            super::unmap_retrying(|| {
+                UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+            });
             CloseHandle(section).unwrap();
             let _ = VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
         }
@@ -7517,6 +7565,35 @@ mod graphics {
             // SAFETY: as above, back to the standard positions.
             unsafe { set(raw, 0, 0, std::ptr::null()) };
             assert!(list.inner.rec().draw_state_now().sample_positions.is_none());
+        });
+    }
+
+    /// The PC's `OMSetDepthBounds` sets the same range as the console's `OMSetDepthBoundsX`, and
+    /// `OMSetFrontAndBackStencilRef` keeps the back faces' reference apart only while it differs
+    /// from the front's; a later `OMSetStencilRef` sets both again.
+    #[test]
+    fn the_pcs_depth_bounds_and_front_and_back_stencil_refs_set_the_draw_state() {
+        let Some(d) = title_device() else { return };
+        super::resources::run(&d, super::resources::DIRECT, |l| {
+            let raw = l.as_raw();
+            let bounds: unsafe extern "system" fn(*mut c_void, f32, f32) = call(raw, "OMSetDepthBounds");
+            let both: unsafe extern "system" fn(*mut c_void, u32, u32) = call(raw, "OMSetFrontAndBackStencilRef");
+            let one: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "OMSetStencilRef");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            // SAFETY: the methods' shapes.
+            unsafe {
+                bounds(raw, 0.125, 0.875);
+                both(raw, 3, 5);
+            }
+            let state = list.inner.rec().draw_state_now();
+            assert_eq!(state.depth_bounds, Some([0.125, 0.875]));
+            assert_eq!((state.stencil_ref, state.stencil_back), (3, Some(5)));
+            // SAFETY: as above.
+            unsafe { one(raw, 7) };
+            let state = list.inner.rec().draw_state_now();
+            assert_eq!((state.stencil_ref, state.stencil_back), (7, None), "one reference for both faces again");
         });
     }
 
