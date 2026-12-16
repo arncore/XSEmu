@@ -7493,6 +7493,35 @@ mod graphics {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// The PC's `OMSetDepthBounds` sets the same range as the console's `OMSetDepthBoundsX`, and
+    /// `OMSetFrontAndBackStencilRef` keeps the back faces' reference apart only while it differs
+    /// from the front's; a later `OMSetStencilRef` sets both again.
+    #[test]
+    fn the_pcs_depth_bounds_and_front_and_back_stencil_refs_set_the_draw_state() {
+        let Some(d) = title_device() else { return };
+        super::resources::run(&d, super::resources::DIRECT, |l| {
+            let raw = l.as_raw();
+            let bounds: unsafe extern "system" fn(*mut c_void, f32, f32) = call(raw, "OMSetDepthBounds");
+            let both: unsafe extern "system" fn(*mut c_void, u32, u32) = call(raw, "OMSetFrontAndBackStencilRef");
+            let one: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "OMSetStencilRef");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            // SAFETY: the methods' shapes.
+            unsafe {
+                bounds(raw, 0.125, 0.875);
+                both(raw, 3, 5);
+            }
+            let state = list.inner.rec().draw_state_now();
+            assert_eq!(state.depth_bounds, Some([0.125, 0.875]));
+            assert_eq!((state.stencil_ref, state.stencil_back), (3, Some(5)));
+            // SAFETY: as above.
+            unsafe { one(raw, 7) };
+            let state = list.inner.rec().draw_state_now();
+            assert_eq!((state.stencil_ref, state.stencil_back), (7, None), "one reference for both faces again");
+        });
+    }
+
     /// A title's command signature of type `kind` alone, `stride` bytes per command.
     pub(super) fn command_signature(d: &Unknown, arguments: &[[u32; 4]], stride: u32) -> Unknown {
         type F = unsafe extern "system" fn(*mut c_void, *const c_void, *mut c_void, *const Guid, *mut *mut c_void) -> Hresult;
