@@ -534,8 +534,36 @@ fn mesh_refused(device: &ID3D12Device) -> Option<&'static str> {
 /// groups flat, and its programs work out any group coordinates themselves). More groups than one row holds are
 /// dropped by name.
 unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u32, z: u32) {
-    const SITE: &str = "command list::DispatchMesh";
     let groups = u64::from(x) * u64::from(y) * u64::from(z);
+    mesh_row(p, "command list::DispatchMesh", groups, || format!("groups = {x} x {y} x {z}"));
+}
+
+/// `DispatchMeshX(groups, flags, indirect arguments, payload)`: the console's own mesh dispatch, its groups already
+/// one row, issued as [`dispatch_mesh`] issues `(groups, 1, 1)`. Its indirect form (an arguments address) and an
+/// amplification payload address are refused by name, since neither's layout is known; the flags are kept on no
+/// host call (what their bits ask is unknown) and named with any refusal.
+///
+/// Provenance: the argument order is the one two separate GPL-3.0-or-later Cores give for this slot, the larp
+/// family's (`larp-frontier`, `crates/larp-gpu/src/list.rs`) and the removed XCL Core in this repository's history
+/// (`987651c1`, `crates/xcl/src/hle/d3d12x/bind.rs`); no code is taken from either.
+unsafe extern "system" fn dispatch_mesh_x(p: *mut Com<GraphicsList>, groups: u32, flags: u64, arguments: u64, payload: u64) {
+    const SITE: &str = "command list::DispatchMeshX";
+    let refused = match (arguments, payload) {
+        (0, 0) => None,
+        (a, _) if a != 0 => Some(format!("the indirect form, arguments at {a:#x}, isn't built")),
+        (_, d) => Some(format!("an amplification payload at {d:#x} isn't built")),
+    };
+    if let Some(why) = refused {
+        super::activity::add(super::activity::Count::DrawDropped, 1);
+        failed(E_NOTIMPL, SITE, || format!("p = {p:?}, groups = {groups}, flags = {flags:#x}: {why}; the dispatch is dropped"));
+        return;
+    }
+    mesh_row(p, SITE, u64::from(groups), || format!("groups = {groups}, flags = {flags:#x}"));
+}
+
+/// Issues `groups` mesh groups as one row of host groups, or drops them by name at `site`: on a host that can't run a
+/// translated mesh shader, or past the one row the host takes.
+fn mesh_row(p: *mut Com<GraphicsList>, site: &'static str, groups: u64, inputs: impl Fn() -> String) {
     let refused = match mesh_refused(&rec(p).device().inner.gpu.device) {
         Some(why) => Some(why.to_string()),
         None if groups > MESH_GROUPS_IN_A_ROW => {
@@ -545,17 +573,17 @@ unsafe extern "system" fn dispatch_mesh(p: *mut Com<GraphicsList>, x: u32, y: u3
     };
     if let Some(why) = refused {
         super::activity::add(super::activity::Count::DrawDropped, 1);
-        failed(E_NOTIMPL, SITE, || format!("p = {p:?}, groups = {x} x {y} x {z}: {why}; the dispatch is dropped"));
+        failed(E_NOTIMPL, site, || format!("p = {p:?}, {}: {why}; the dispatch is dropped", inputs()));
         return;
     }
     let issue = |l: &ID3D12GraphicsCommandList| match l.cast::<ID3D12GraphicsCommandList6>() {
         // SAFETY: a recording host list with a mesh pipeline set, on a host with mesh shaders.
         Ok(l6) => unsafe { l6.DispatchMesh(groups as u32, 1, 1) },
         Err(e) => {
-            failed(e.code().0, SITE, || format!("p = {p:?}: the host list has no DispatchMesh; the dispatch is dropped"));
+            failed(e.code().0, site, || format!("p = {p:?}: the host list has no DispatchMesh; the dispatch is dropped"));
         }
     };
-    draw_with(p, SITE, 0, 0, true, issue);
+    draw_with(p, site, 0, 0, true, issue);
 }
 
 /// Where the host's `ExecuteIndirect` reads bytes of a title buffer from: the one host buffer holding them all, or a
@@ -1011,6 +1039,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("IASetVertexBuffers", set_vertex_buffers as *const () as usize),
         ("DrawInstanced", draw_instanced as *const () as usize),
         ("DispatchMesh", dispatch_mesh as *const () as usize),
+        ("DispatchMeshX", dispatch_mesh_x as *const () as usize),
         ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
         ("ExecuteIndirect", execute_indirect as *const () as usize),
     ]

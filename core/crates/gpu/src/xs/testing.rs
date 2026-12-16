@@ -8168,6 +8168,49 @@ mod graphics {
         assert_eq!(kept, &records[..], "the guard changes its own copy, never the title's arguments");
         crate::xs::entry::tests::assert_no_debug_errors();
     }
+
+    /// `DispatchMeshX` takes its groups as one row and goes the way `DispatchMesh`'s do: on a list with no pipeline
+    /// set, both reach the mesh draw and fail there alike, a title's flags change nothing, and its indirect form and an
+    /// amplification payload are refused by name before anything is recorded.
+    #[test]
+    fn dispatch_mesh_x_goes_the_way_dispatch_mesh_does() {
+        const SITE: &str = "command list::DispatchMeshX";
+        let Some(d) = title_device() else { return };
+        let count = crate::xs::failures::count_here;
+        let (not_impl, invalid) = (crate::xs::com::E_NOTIMPL, E_INVALIDARG);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let mesh: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "DispatchMesh");
+            let mesh_x: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u64) = call(raw, "DispatchMeshX");
+            let plain = count("command list::DispatchMesh", invalid);
+            // SAFETY: DispatchMesh's shape.
+            unsafe { mesh(raw, 4, 2, 1) };
+            let host_refuses = count("command list::DispatchMesh", invalid) == plain;
+            let before = (count(SITE, invalid), count(SITE, not_impl));
+            for flags in [0, 1, 0x8000_0000_0000_0000] {
+                // SAFETY: DispatchMeshX's shape, its direct form.
+                unsafe { mesh_x(raw, 8, flags, 0, 0) };
+            }
+            if host_refuses {
+                assert_eq!(count(SITE, not_impl), before.1 + 3, "refused as DispatchMesh is, without mesh shaders");
+            } else {
+                assert_eq!(count(SITE, invalid), before.0 + 3, "each reaches the mesh draw, which wants a pipeline");
+                assert_eq!(count(SITE, not_impl), before.1);
+                // SAFETY: as above, past the one row of host groups.
+                unsafe { mesh_x(raw, 65536, 0, 0, 0) };
+                assert_eq!(count(SITE, not_impl), before.1 + 1, "past one row");
+            }
+            let refused = count(SITE, not_impl);
+            let invalid_now = count(SITE, invalid);
+            // SAFETY: DispatchMeshX's shape; the refused forms read neither address.
+            unsafe { mesh_x(raw, 8, 0, 0x1_0000, 0) };
+            // SAFETY: as above.
+            unsafe { mesh_x(raw, 8, 0, 0, 0x2_0000) };
+            assert_eq!(count(SITE, not_impl), refused + 2, "the indirect form and a payload are refused");
+            assert_eq!(count(SITE, invalid), invalid_now, "neither reaches the mesh draw");
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
 }
 
 /// `COVERAGE.md`'s table is the tables the Core hands out: per interface, the slots a method of
