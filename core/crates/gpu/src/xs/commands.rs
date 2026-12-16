@@ -1013,6 +1013,36 @@ fn write_value<T: List>(p: *mut Com<T>, site: &'static str, address: u64, value:
     rec.probe(site);
 }
 
+/// `WriteBufferImmediate(count, params, modes)`: the PC's, each `{ Dest, Value }` a 32-bit write to title GPU address
+/// `Dest` at its mode's point (none given: the default, as on the PC), the same writes the console's labels make.
+unsafe extern "system" fn write_buffer_immediate(
+    p: *mut Com<GraphicsList>,
+    count: u32,
+    params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+    modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+) {
+    const SITE: &str = "ID3D12GraphicsCommandList::WriteBufferImmediate";
+    if count == 0 {
+        return;
+    }
+    if params.is_null() {
+        failures::failed(E_INVALIDARG, SITE, || format!("{count} writes and no parameters"));
+        return;
+    }
+    // SAFETY: the title's `count` parameters, and `count` modes or null.
+    let (params, modes) = unsafe {
+        (std::slice::from_raw_parts(params, count as usize), (!modes.is_null()).then(|| std::slice::from_raw_parts(modes, count as usize)))
+    };
+    for (i, w) in params.iter().enumerate() {
+        let mode = modes.map_or(D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT, |m| m[i]);
+        if !(0..=2).contains(&mode.0) {
+            failures::failed(E_INVALIDARG, SITE, || format!("write {i} to {:#x}: mode {}", w.Dest, mode.0));
+            continue;
+        }
+        write_value(p, SITE, w.Dest, u64::from(w.Value), false, mode);
+    }
+}
+
 /// `Write32BitValueBottomOfPipeX(address, value, flush, flags)`: after all the work before it.
 unsafe extern "system" fn write32_bottom<T: List>(p: *mut Com<T>, address: u64, value: u32, _flush: u32, flags: u32) {
     const SITE: &str = "ID3D12GraphicsCommandList::Write32BitValueBottomOfPipeX";
@@ -1397,6 +1427,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("SampleCountersX", ignored as *const () as usize),
         ("StopCountersX", ignored as *const () as usize),
         ("Write32BitValueBottomOfPipeX", write32_bottom::<GraphicsList> as *const () as usize),
+        ("WriteBufferImmediate", write_buffer_immediate as *const () as usize),
         ("Write64BitValueBottomOfPipeX", write64_bottom::<GraphicsList> as *const () as usize),
         ("Write32BitValueTopOfPipeX", write32_top as *const () as usize),
         ("Write64BitValueTopOfPipeX", write64_top as *const () as usize),
