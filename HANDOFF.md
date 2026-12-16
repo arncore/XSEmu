@@ -1,4 +1,5 @@
-> 2026-12-07: XSEmu Core is discontinued; its code stays in `core/`, unmaintained. The launcher continues.
+> 2026-12-16: XSEmu Core development restarts on this fork; [docs/core/ROADMAP.md](docs/core/ROADMAP.md) has the plan.
+> (2026-12-07: upstream discontinued the Core. The launcher continued.)
 
 # XSEmu – handoff (2026-12-02)
 

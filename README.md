@@ -14,6 +14,8 @@
 </div>
 
 > **XSEmu Core is discontinued.** Development stopped on 7 December 2026 for lack of funding; the project is run by a student and funded only by donations. The last build rendered the in-game scene for the first time. XSEmu Launcher remains in active development, with support for multiple cores, per-core mod support, save transfer between cores and detection of existing installs.
+>
+> **This fork restarts XSEmu Core development (2026-12-16).** [docs/core/ROADMAP.md](docs/core/ROADMAP.md) has where it stands and the milestones.
 
 XSEmu Launcher is the desktop app. Add your game folders, browse your library, and pick which
 runner plays each game. The launcher installs community runners on request, each pinned to a
