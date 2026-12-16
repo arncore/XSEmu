@@ -3515,7 +3515,6 @@ mod bindless {
         let uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const c_void, u64) =
             call(d.as_raw(), "CreateUnorderedAccessView");
         let typed = crate::xs::views::SrvDesc { format: 42, dimension: 1, mapping: 0x1688, _pad: 0, view: [8, 0, 4, 0, 0, 0] };
-        let before = b.pairs_in_use();
         // SAFETY: the methods' shapes, on slots of the heap.
         unsafe {
             cbv(d.as_raw(), &crate::xs::views::CbvDesc { location: at + 0x100, size: 256, _pad: 0 }, start);
@@ -3527,7 +3526,10 @@ mod bindless {
         let host = |at: u64| b.host_index(b.resolve(at));
         assert_eq!([host(start), host(start + 32), host(start + 64)], [NULL_PAIR; 3], "buffers name the null pair");
         assert_ne!(host(start + 96), NULL_PAIR, "the texture has its views");
-        assert_eq!(b.pairs_in_use(), before + 1, "one pair, the texture's");
+        // Each slot's own pair, not the pool's count: other tests take and free pairs at the same time.
+        let holds = |at: u64| b.holds_pair(b.resolve(at));
+        assert_eq!([holds(start), holds(start + 32), holds(start + 64)], [false; 3], "buffers take no pair");
+        assert!(holds(start + 96), "the texture takes one");
     }
 
     #[test]
