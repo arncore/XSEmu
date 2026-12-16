@@ -8311,10 +8311,10 @@ mod page_pools {
     }
 
     /// A reserved buffer has address space of its own, and the queue's tile mappings become page remaps into it: heap
-    /// tiles in a run, a repeated tile, no tile, skipped tiles, and another reserved buffer's tiles; a texture's tile
-    /// mappings fail by name.
+    /// tiles in a run, a repeated tile, no tile, skipped tiles, and another reserved buffer's tiles; a texture's tiles
+    /// are the pages its console layout keeps them in, its packed mips one tile, and one with no such layout fails.
     #[test]
-    fn tile_mappings_remap_a_reserved_buffers_pages() {
+    fn tile_mappings_remap_a_reserved_resources_pages() {
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(d) = super::super::entry::tests::private_device() else { return };
         type Reserved = unsafe extern "system" fn(
@@ -8435,24 +8435,104 @@ mod page_pools {
             ]
         );
 
-        let texture = reserved(D3D12_RESOURCE_DESC {
+        // A texture's tiles are the pages its console layout keeps them in: the console's 64 KiB display swizzle
+        // (XG layout 266), 512 by 512 at four bytes, 10 mips: 4 by 4 tiles, then 2 by 2, then 1, then the packed mips.
+        let texture_desc = |layout: i32| D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 512,
             Height: 512,
             DepthOrArraySize: 1,
-            MipLevels: 1,
+            MipLevels: 10,
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Layout: D3D12_TEXTURE_LAYOUT(layout),
             ..Default::default()
-        });
+        };
+        let texture = reserved(texture_desc(266));
+        let at_t = res(&texture).address;
+        let tiling = crate::formats::xg_layout::Tiling::new(
+            crate::xs::states::texture_surface(crate::xs::resource::console_desc(&texture_desc(266))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((tiling.tiles(), tiling.standard_mips()), (22, 3));
+        let tile = |x, y, subresource| {
+            let at = crate::formats::xg_layout::TileAt { x, y, z: 0, subresource };
+            at_t + tiling.page(tiling.index(at).unwrap()).unwrap()
+        };
+        let pages = |remaps: &[Remap]| {
+            let step = |from: Source, k: u64| match from {
+                Source::Run(a) => Source::Run(a + k * PAGE),
+                other => other,
+            };
+            remaps.iter().flat_map(|r| (0..r.pages).map(move |k| (r.at + k * PAGE, step(r.from, k)))).collect::<Vec<_>>()
+        };
+        TILES_SEEN.lock().unwrap().clear();
+        let at = |x, y, subresource| D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: y, Z: 0, Subresource: subresource };
+        let boxed = D3D12_TILE_REGION_SIZE { NumTiles: 4, UseBox: true.into(), Width: 2, Height: 2, Depth: 1 };
+        // A 2 by 2 box at (1, 1) of mip 0 from heap tiles 0..4, mip 1's last tile and the packed mips (named
+        // through the last mip) from heap tile 6, by the resource's tile order.
+        let (starts, sizes) = ([at(1, 1, 0), at(1, 1, 1), at(0, 0, 9)], [boxed, size(1), size(1)]);
+        let (offsets, counts) = ([0u32, 6], [4u32, 2]);
+        // SAFETY (all below): the methods' shapes, on the test's objects.
+        unsafe {
+            let hr = update(
+                q.as_raw(),
+                texture.as_raw(),
+                3,
+                starts.as_ptr(),
+                sizes.as_ptr(),
+                heap.as_raw(),
+                2,
+                std::ptr::null(),
+                offsets.as_ptr(),
+                counts.as_ptr(),
+                0,
+            );
+            assert_eq!(hr, S_OK);
+            assert_eq!(copy(q.as_raw(), texture.as_raw(), &at(0, 0, 2), texture.as_raw(), &at(2, 2, 0), &size(1), 0), S_OK);
+            let outside = update(
+                q.as_raw(),
+                texture.as_raw(),
+                1,
+                [at(2, 0, 1)].as_ptr(),
+                [size(1)].as_ptr(),
+                heap.as_raw(),
+                1,
+                std::ptr::null(),
+                offsets.as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+            assert_eq!(outside, E_INVALIDARG, "mip 1 is 2 tiles across");
+        }
+        let seen = pages(&TILES_SEEN.lock().unwrap());
+        assert_eq!(
+            seen,
+            [
+                (tile(1, 1, 0), Source::Run(h)),
+                (tile(2, 1, 0), Source::Run(h + PAGE)),
+                (tile(1, 2, 0), Source::Run(h + 2 * PAGE)),
+                (tile(2, 2, 0), Source::Run(h + 3 * PAGE)),
+                (tile(1, 1, 1), Source::Run(h + 6 * PAGE)),
+                (tile(0, 0, 3), Source::Run(h + 7 * PAGE)),
+                (tile(0, 0, 2), Source::Run(tile(2, 2, 0))),
+            ]
+        );
+        let pages_of_t: std::collections::BTreeSet<u64> = seen.iter().map(|(at, _)| *at).collect();
+        assert_eq!(pages_of_t.len(), 7, "each tile its own page");
+        assert!(
+            pages_of_t.iter().all(|&p| p.is_multiple_of(PAGE) && p >= at_t && p + PAGE <= at_t + res(&texture).reserved_bytes().unwrap())
+        );
+
+        // A texture with no console layout in 64 KiB blocks (the PC's 64 KiB undefined swizzle) is refused by name.
+        let pc = reserved(texture_desc(D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0));
         // SAFETY: as above.
         let hr = unsafe {
             update(
                 q.as_raw(),
-                texture.as_raw(),
+                pc.as_raw(),
                 1,
-                starts.as_ptr(),
+                [at(0, 0, 0)].as_ptr(),
                 [size(1)].as_ptr(),
                 heap.as_raw(),
                 1,
@@ -8462,7 +8542,7 @@ mod page_pools {
                 0,
             )
         };
-        assert_eq!(hr, E_NOTIMPL, "a texture's tiles need its layout");
+        assert_eq!(hr, E_NOTIMPL, "no console tile layout");
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 

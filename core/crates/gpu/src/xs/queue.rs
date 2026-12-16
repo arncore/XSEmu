@@ -709,10 +709,91 @@ fn apply_remaps(q: &Queue, site: &'static str, remaps: Vec<Remap>) -> Hresult {
     }
 }
 
+/// A reserved resource's tiles as pages: each tile's byte offset from the resource's address. A buffer's tile N is
+/// the 64 KiB page N; a texture's is the page of its console layout that holds the tile (`xg_layout::Tiling`).
+struct Tiles<'a> {
+    resource: &'a super::resource::Resource,
+    texture: Option<crate::formats::xg_layout::Tiling>,
+    /// Tiles in all.
+    count: u64,
+}
+
+impl<'a> Tiles<'a> {
+    /// `r`'s tiles; none for a resource that isn't reserved or a texture whose layout has no page tiles, with why.
+    fn of(r: &'a super::resource::Resource) -> Result<Self, (Hresult, String)> {
+        let Some(reserved) = r.reserved_bytes() else {
+            return Err((E_INVALIDARG, format!("resource at {:#x} isn't a reserved resource", r.address)));
+        };
+        if r.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            return Ok(Tiles { resource: r, texture: None, count: reserved / PAGE });
+        }
+        let surface = super::states::texture_surface(super::resource::console_desc(&r.desc))
+            .map_err(|hr| (E_NOTIMPL, format!("a texture at {:#x}: no console layout ({hr:#x})", r.address)))?;
+        let tiling =
+            crate::formats::xg_layout::Tiling::new(surface).map_err(|why| (E_NOTIMPL, format!("a texture at {:#x}: {why}", r.address)))?;
+        let count = tiling.tiles();
+        Ok(Tiles { resource: r, texture: Some(tiling), count })
+    }
+
+    /// The tiles one region names, in order: from `start` (null: the first), `size` tiles (null: one, or every tile
+    /// when `whole`), a box of them across, down and deep, or that many in the resource's tile order.
+    fn region(
+        &self,
+        start: Option<D3D12_TILED_RESOURCE_COORDINATE>,
+        size: Option<D3D12_TILE_REGION_SIZE>,
+        whole: bool,
+    ) -> Result<Vec<u64>, String> {
+        let start = start.unwrap_or_default();
+        let at = |x: u32, y: u32, z: u32| -> Result<u64, String> {
+            let Some(t) = &self.texture else {
+                return if y == 0 && z == 0 && start.Subresource == 0 && u64::from(x) < self.count {
+                    Ok(u64::from(x))
+                } else {
+                    Err(format!("buffer tile ({x}, {y}, {z}) of subresource {} past its {} tiles", start.Subresource, self.count))
+                };
+            };
+            let tile = crate::formats::xg_layout::TileAt { x, y, z, subresource: start.Subresource };
+            t.index(tile).ok_or_else(|| format!("tile {tile:?} is outside the texture"))
+        };
+        let first = at(start.X, start.Y, start.Z)?;
+        let indices: Vec<u64> = match size {
+            Some(s) if s.UseBox.as_bool() => {
+                let mut v = Vec::with_capacity((s.Width * u32::from(s.Height) * u32::from(s.Depth)) as usize);
+                for z in 0..u32::from(s.Depth) {
+                    for y in 0..u32::from(s.Height) {
+                        for x in 0..s.Width {
+                            v.push(at(start.X + x, start.Y + y, start.Z + z)?);
+                        }
+                    }
+                }
+                v
+            }
+            Some(s) => (first..first.saturating_add(u64::from(s.NumTiles))).collect(),
+            None if whole => (0..self.count).collect(),
+            None => vec![first],
+        };
+        if let Some(&past) = indices.iter().find(|&&i| i >= self.count) {
+            return Err(format!("tile {past} past the resource's {}", self.count));
+        }
+        indices.iter().map(|&i| self.page(i)).collect()
+    }
+
+    /// The byte offset of tile `index`'s page.
+    fn page(&self, index: u64) -> Result<u64, String> {
+        let at = match &self.texture {
+            None => Some(index * PAGE),
+            Some(t) => t.page(index),
+        };
+        at.filter(|&at| self.resource.reserved_bytes().is_some_and(|len| at + PAGE <= len))
+            .ok_or_else(|| format!("tile {index} has no page in the resource's address space"))
+    }
+}
+
 /// `UpdateTileMappings(resource, regions, starts, sizes, heap, ranges, flags, heap offsets, tile counts, flags)`: the
 /// resource's tiles listed by its regions, in order, get the heap's tiles its ranges list, in order, through the
-/// page remaps the page pools use: a reserved resource's tile is the 64 KiB page at its address plus 64 KiB per tile.
-/// Buffers only for now: a texture's tile coordinates need its console tile layout, so a texture fails by name.
+/// page remaps the page pools use. A reserved resource's tile is a 64 KiB page in address space of its own: a
+/// buffer's the page at its address plus 64 KiB per tile, a texture's the page its console layout keeps the tile in
+/// ([`Tiles`]), so the texture is filled from the heap's pages as any texture placed on title memory is.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn update_tile_mappings(
     p: This,
@@ -734,13 +815,10 @@ unsafe extern "system" fn update_tile_mappings(
     let Some(r) = (unsafe { downcast::<super::resource::Resource>(resource) }) else {
         return fail(E_INVALIDARG, format!("resource {resource:?} isn't one of the Core's"));
     };
-    let Some(reserved) = r.inner.reserved_bytes() else {
-        return fail(E_INVALIDARG, format!("resource at {:#x} isn't a reserved resource", r.inner.address));
+    let resource_tiles = match Tiles::of(&r.inner) {
+        Ok(t) => t,
+        Err((hr, why)) => return fail(hr, why),
     };
-    if r.inner.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-        return fail(E_NOTIMPL, format!("a texture at {:#x}: its tiles need its console tile layout", r.inner.address));
-    }
-    let resource_tiles = reserved / PAGE;
     // SAFETY: the title's arrays of `region_count` and `range_count` entries, each one null or that long.
     let read = |at: *const u32, n: u32| {
         (!at.is_null()).then(|| (0..n as usize).map(|i| unsafe { at.add(i).read_unaligned() }).collect::<Vec<_>>())
@@ -751,17 +829,10 @@ unsafe extern "system" fn update_tile_mappings(
         let start = (!starts.is_null()).then(|| unsafe { starts.add(i).read_unaligned() });
         // SAFETY: as above.
         let size = (!sizes.is_null()).then(|| unsafe { sizes.add(i).read_unaligned() });
-        let first = u64::from(start.map_or(0, |c| c.X));
-        let count = match size {
-            Some(s) if s.UseBox.as_bool() => u64::from(s.Width),
-            Some(s) => u64::from(s.NumTiles),
-            None if starts.is_null() && region_count == 1 => resource_tiles,
-            None => 1,
-        };
-        if first.checked_add(count).is_none_or(|end| end > resource_tiles) {
-            return fail(E_INVALIDARG, format!("region {i}: tiles {first}+{count} past the resource's {resource_tiles}"));
+        match resource_tiles.region(start, size, starts.is_null() && region_count == 1) {
+            Ok(t) => tiles.extend(t),
+            Err(why) => return fail(E_INVALIDARG, format!("region {i}: {why}")),
         }
-        tiles.extend(first..first + count);
     }
     // SAFETY: the title's heap pointer, or null for ranges that map no heap tiles.
     let heap = unsafe { downcast::<super::pageables::Heap>(heap) };
@@ -795,19 +866,23 @@ unsafe extern "system" fn update_tile_mappings(
             let at = h.inner.address(tile * PAGE, PAGE).ok_or_else(|| format!("range {k}: heap tile {tile} past its heap"))?;
             Ok(if single { pages::Source::Repeat(at) } else { pages::Source::Run(at) })
         };
-        for (j, &t) in run.iter().enumerate() {
+        for (j, &offset) in run.iter().enumerate() {
             let from = match source(j as u64) {
                 Ok(f) => f,
                 Err(why) => return fail(E_INVALIDARG, why),
             };
-            let at = r.inner.address + t * PAGE;
-            match remaps.last_mut() {
-                Some(last) if last.at + last.pages * PAGE == at && continues(last, from) => last.pages += 1,
-                _ => remaps.push(Remap { at, pages: 1, from }),
-            }
+            push_page(&mut remaps, r.inner.address + offset, from);
         }
     }
     apply_remaps(this(p), SITE, remaps)
+}
+
+/// Adds the page at `at` mapped from `from` to `remaps`, as one more page of the last remap where it runs on from it.
+fn push_page(remaps: &mut Vec<Remap>, at: u64, from: pages::Source) {
+    match remaps.last_mut() {
+        Some(last) if last.at + last.pages * PAGE == at && continues(last, from) => last.pages += 1,
+        _ => remaps.push(Remap { at, pages: 1, from }),
+    }
 }
 
 /// Whether one more page from `from` runs on from `last`: the next page of a run, the same repeated page, or no page.
@@ -821,7 +896,7 @@ fn continues(last: &Remap, from: pages::Source) -> bool {
 }
 
 /// `CopyTileMappings(dst, dst start, src, src start, size, flags)`: the destination's tiles get the pages the source's
-/// tiles have. Buffers only for now, as [`update_tile_mappings`].
+/// tiles have, tile for tile in the region's order, each resource's tiles as [`Tiles`] finds them.
 unsafe extern "system" fn copy_tile_mappings(
     p: This,
     dst: *mut c_void,
@@ -839,25 +914,23 @@ unsafe extern "system" fn copy_tile_mappings(
     else {
         return fail(E_INVALIDARG, format!("{dst:?} or {src:?} isn't one of the Core's resources"));
     };
-    let (Some(d_bytes), Some(s_bytes)) = (d.inner.reserved_bytes(), s.inner.reserved_bytes()) else {
-        return fail(E_INVALIDARG, "both must be reserved resources".into());
+    let (dt, st) = match (Tiles::of(&d.inner), Tiles::of(&s.inner)) {
+        (Ok(dt), Ok(st)) => (dt, st),
+        (Err((hr, why)), _) | (_, Err((hr, why))) => return fail(hr, why),
     };
-    if [&d, &s].iter().any(|r| r.inner.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        return fail(E_NOTIMPL, "a texture: its tiles need its console tile layout".into());
-    }
     // SAFETY: the title's coordinates and size, or null.
     let (ds, ss, size) = unsafe { (dst_start.as_ref(), src_start.as_ref(), size.as_ref()) };
     let (Some(ds), Some(ss), Some(size)) = (ds, ss, size) else { return fail(E_INVALIDARG, "a null coordinate or size".into()) };
-    let n = u64::from(if size.UseBox.as_bool() { size.Width } else { size.NumTiles });
-    let (dt, st) = (u64::from(ds.X), u64::from(ss.X));
-    if dt + n > d_bytes / PAGE || st + n > s_bytes / PAGE {
-        return fail(E_INVALIDARG, format!("{n} tiles from {st} to {dt}: past a resource"));
+    let (to, from) = match (dt.region(Some(*ds), Some(*size), false), st.region(Some(*ss), Some(*size), false)) {
+        (Ok(to), Ok(from)) => (to, from),
+        (Err(why), _) => return fail(E_INVALIDARG, format!("destination: {why}")),
+        (_, Err(why)) => return fail(E_INVALIDARG, format!("source: {why}")),
+    };
+    let mut remaps: Vec<Remap> = Vec::new();
+    for (t, f) in to.iter().zip(&from) {
+        push_page(&mut remaps, d.inner.address + t, pages::Source::Run(s.inner.address + f));
     }
-    if n == 0 {
-        return S_OK;
-    }
-    let remap = Remap { at: d.inner.address + dt * PAGE, pages: n, from: pages::Source::Run(s.inner.address + st * PAGE) };
-    apply_remaps(this(p), SITE, vec![remap])
+    apply_remaps(this(p), SITE, remaps)
 }
 
 /// The title's `count` ranges at `ranges`.
