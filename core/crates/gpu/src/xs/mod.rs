@@ -70,6 +70,8 @@ mod queue;
 pub mod rawviews;
 pub mod record;
 #[cfg(windows)]
+mod renderpass;
+#[cfg(windows)]
 mod resource;
 pub mod retire;
 pub mod rootsig;

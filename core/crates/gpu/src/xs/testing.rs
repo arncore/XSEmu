@@ -5028,6 +5028,113 @@ mod device_family {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// A render pass clears its 4x target as its beginning access asks and resolves it into a plain one at its end:
+    /// the plain texture reads back as the clear colour everywhere.
+    #[test]
+    fn a_render_pass_clears_and_resolves_its_target() {
+        let Some(d) = title_device() else { return };
+        let target = |samples| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let msaa = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(4), 0x4);
+        let plain = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(1), 0x1000);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256 * 64), 0x400);
+        let (_h, rtv) = super::resources::rtv_heap(&d);
+        let view: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, u64) = call(d.as_raw(), "CreateRenderTargetView");
+        // SAFETY: CreateRenderTargetView's shape.
+        unsafe { view(d.as_raw(), msaa.as_raw(), std::ptr::null(), rtv) };
+        let area = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
+        let subresource = D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS {
+            SrcSubresource: 0,
+            DstSubresource: 0,
+            DstX: 0,
+            DstY: 0,
+            SrcRect: area,
+        };
+        // SAFETY: the console's objects in the PC's resource fields, read by the Core as pointers and never released.
+        let (src_field, dst_field) = unsafe {
+            (
+                std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(msaa.as_raw()),
+                std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(plain.as_raw()),
+            )
+        };
+        let desc = D3D12_RENDER_PASS_RENDER_TARGET_DESC {
+            cpuDescriptor: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv as usize },
+            BeginningAccess: D3D12_RENDER_PASS_BEGINNING_ACCESS {
+                Type: D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR,
+                Anonymous: D3D12_RENDER_PASS_BEGINNING_ACCESS_0 {
+                    Clear: D3D12_RENDER_PASS_BEGINNING_ACCESS_CLEAR_PARAMETERS {
+                        ClearValue: D3D12_CLEAR_VALUE {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 1.0, 0.0, 1.0] },
+                        },
+                    },
+                },
+            },
+            EndingAccess: D3D12_RENDER_PASS_ENDING_ACCESS {
+                Type: D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE,
+                Anonymous: D3D12_RENDER_PASS_ENDING_ACCESS_0 {
+                    Resolve: std::mem::ManuallyDrop::new(D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS {
+                        pSrcResource: src_field,
+                        pDstResource: dst_field,
+                        SubresourceCount: 1,
+                        pSubresourceParameters: &subresource,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        ResolveMode: D3D12_RESOLVE_MODE_AVERAGE,
+                        PreserveResolveSource: false.into(),
+                    }),
+                },
+            },
+        };
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            type Begin = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RENDER_PASS_RENDER_TARGET_DESC, *const c_void, u32);
+            let begin: Begin = call(raw, "BeginRenderPass");
+            let end: unsafe extern "system" fn(*mut c_void) = call(raw, "EndRenderPass");
+            #[repr(C)]
+            struct Location {
+                resource: *mut c_void,
+                kind: u32,
+                pad: u32,
+                footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+            }
+            let copy: unsafe extern "system" fn(*mut c_void, *const Location, u32, u32, u32, *const Location, *const c_void) =
+                call(raw, "CopyTextureRegion");
+            // SAFETY: the methods' shapes, on the test's textures.
+            unsafe {
+                begin(raw, 1, &desc, std::ptr::null(), 0);
+                end(raw);
+                transition(l, &plain, 0x1000, 0x800);
+                let src = Location { resource: plain.as_raw(), kind: 0, pad: 0, footprint: Default::default() };
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 64,
+                        Height: 64,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                };
+                let dst = Location { resource: back.as_raw(), kind: 1, pad: 0, footprint };
+                copy(raw, &dst, 0, 0, 0, &src, std::ptr::null());
+            }
+        });
+        // SAFETY: a mapped readback buffer of 64 rows the GPU is done with.
+        let texels = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64 * 64) };
+        let green = 0xff00_ff00_u32;
+        assert!(texels.iter().all(|&t| t == green), "every texel the cleared colour; first {:#x}", texels[0]);
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     fn fence_word(f: &Unknown) -> u64 {
         let get: unsafe extern "system" fn(*mut c_void) -> u64 = call(f.as_raw(), "GetGpuAddressX");
         // SAFETY: GetGpuAddressX's shape.

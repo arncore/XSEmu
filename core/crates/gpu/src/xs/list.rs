@@ -77,6 +77,8 @@ struct Recording {
     known: Vec<KnownCheck>,
     /// The V#s its binds read from volatile tables, and the pipeline built for each, checked at each submit.
     words: HashMap<(WordCheck, usize), ComPtr<PipelineState>>,
+    /// The resolves the open render pass does at its end ([`super::renderpass`]).
+    pass: super::renderpass::Pending,
 }
 
 /// A gather buffer, the bytes of it the segment used, and the state its last use left it in.
@@ -494,6 +496,11 @@ impl Recorder {
                 false
             }
         }
+    }
+
+    /// The open render pass's pending end, to read or change.
+    pub fn render_pass<R>(&self, f: impl FnOnce(&mut super::renderpass::Pending) -> R) -> R {
+        f(&mut self.lock().pass)
     }
 
     /// Notes transitions of filled textures: at once on a list already executed while open,
@@ -1233,6 +1240,7 @@ impl Class for GraphicsList {
         m.extend(super::arguments::graphics());
         m.extend(super::pipeline::graphics());
         m.extend(super::draw::graphics());
+        m.extend(super::renderpass::graphics());
         m
     }
 
