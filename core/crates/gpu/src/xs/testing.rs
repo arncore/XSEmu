@@ -8178,7 +8178,7 @@ mod graphics {
         let Some(d) = title_device() else { return };
         let count = crate::xs::failures::count_here;
         let (not_impl, invalid) = (crate::xs::com::E_NOTIMPL, E_INVALIDARG);
-        run(&d, DIRECT, |l| {
+        super::resources::run(&d, super::resources::DIRECT, |l| {
             let raw = l.as_raw();
             let mesh: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = call(raw, "DispatchMesh");
             let mesh_x: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u64) = call(raw, "DispatchMeshX");
