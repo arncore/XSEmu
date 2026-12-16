@@ -51,11 +51,15 @@ QString readTrimmed(const QString& path)
 #endif
 
 #ifdef Q_OS_WIN
-// D3D12_OPTIONS16 of the adapter's device, the way VIctory-SandBar asks it (crates/victory-gpu/src/
-// cardpool.rs): Unknown when there is no Direct3D 12 or its runtime does not know the query. The two
-// values are from the public DirectX-Headers d3d12.h (MIT), so an older Windows SDK builds this too.
-GpuUploadHeaps askUploadHeaps(IDXGIAdapter1* adapter)
+// Ask the selected adapter once. Leave each feature unknown if its query fails. The layouts
+// follow the public DirectX-Headers d3d12.h (MIT) so older Windows SDKs can build this too.
+void askGpuFeatures(IDXGIAdapter1* adapter, HardwareInfo& hw)
 {
+    constexpr auto kOptions7 = static_cast<D3D12_FEATURE>(32); // D3D12_FEATURE_D3D12_OPTIONS7
+    struct Options7 {
+        UINT meshShaderTier;
+        UINT samplerFeedbackTier;
+    };
     constexpr auto kOptions16 = static_cast<D3D12_FEATURE>(45); // D3D12_FEATURE_D3D12_OPTIONS16
     struct Options16 {
         BOOL dynamicDepthBiasSupported;
@@ -63,20 +67,23 @@ GpuUploadHeaps askUploadHeaps(IDXGIAdapter1* adapter)
     };
     const HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
     if (!d3d12)
-        return GpuUploadHeaps::Unknown;
-    GpuUploadHeaps answer = GpuUploadHeaps::Unknown;
+        return;
     using CreateDevice = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
     if (const auto create = reinterpret_cast<CreateDevice>(reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice")))) {
         ID3D12Device* device = nullptr;
         if (SUCCEEDED(create(adapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
-            Options16 options{};
-            if (SUCCEEDED(device->CheckFeatureSupport(kOptions16, &options, sizeof(options))))
-                answer = options.gpuUploadHeapSupported ? GpuUploadHeaps::Supported : GpuUploadHeaps::Unsupported;
+            Options7 tiers{};
+            if (SUCCEEDED(device->CheckFeatureSupport(kOptions7, &tiers, sizeof(tiers))))
+                hw.meshShaders = tiers.meshShaderTier != 0; // D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            if (hw.gpuVendorId == 0x10DE) {
+                Options16 options{};
+                if (SUCCEEDED(device->CheckFeatureSupport(kOptions16, &options, sizeof(options))))
+                    hw.gpuUploadHeaps = options.gpuUploadHeapSupported ? GpuUploadHeaps::Supported : GpuUploadHeaps::Unsupported;
+            }
             device->Release();
         }
     }
     FreeLibrary(d3d12);
-    return answer;
 }
 #endif
 
@@ -121,9 +128,9 @@ HardwareInfo HardwareInfo::read()
                 chosen = i;
             }
         }
-        // only a runner for NVIDIA cards asks (Runners::gpuUploadHeapsProblem), so no other GPU gets a device made on it
-        if (hw.gpuVendorId == 0x10DE && chosen != UINT(-1) && SUCCEEDED(factory->EnumAdapters1(chosen, &adapter))) {
-            hw.gpuUploadHeaps = askUploadHeaps(adapter);
+        // A stand-in GPU must not inherit the real adapter's capabilities.
+        if (chosen != UINT(-1) && qEnvironmentVariableIsEmpty("XSEMU_GPU") && SUCCEEDED(factory->EnumAdapters1(chosen, &adapter))) {
+            askGpuFeatures(adapter, hw);
             adapter->Release();
         }
         factory->Release();

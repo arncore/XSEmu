@@ -3,6 +3,8 @@
 #include <QObject>
 #include <QString>
 
+#include <optional>
+
 // Whether Direct3D 12 offers GPU upload heaps (D3D12_OPTIONS16's GPUUploadHeapSupported) on the GPU
 // below: the Windows 11 24H2 runtime does on a card whose whole memory is visible through resizable BAR.
 // Unknown when the runtime did not answer (an older Windows, no Direct3D 12) or nothing asked.
@@ -18,6 +20,7 @@ struct HardwareInfo {
     quint32 gpuVendorId = 0;    // PCI vendor of that GPU (DXGI VendorId, Vulkan vendorID, /sys .../vendor); 0: unknown
     // asked of an NVIDIA GPU only; %XSEMU_GPU_UPLOAD_HEAPS% (1 or 0) stands in for the answer
     GpuUploadHeaps gpuUploadHeaps = GpuUploadHeaps::Unknown;
+    std::optional<bool> meshShaders; // Direct3D 12's MeshShaderTier, empty if the driver did not answer
 
     static HardwareInfo read();
     static quint64 availableRam(); // cheap, for polling
@@ -27,7 +30,6 @@ struct HardwareInfo {
 
 #ifdef Q_OS_LINUX
 #include <QList>
-#include <optional>
 
 // The GPUs a Vulkan loader lists (docs/launcher-linux.md): sysfs names an NVIDIA card only by its PCI
 // ids and gives no VRAM for it, so the name, vendor and VRAM come from the Vulkan driver.

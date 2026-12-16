@@ -107,6 +107,7 @@ private slots:
     void victoryRunnersDisableOwnPreload();
     void runnerRuntimeOnWindows10();
     void meshShaderFamilies();
+    void reportedMeshShaderSupport();
     void darnerRunner();
     void aReplacedRunnerInstallsNoMore();
     void aWithdrawnRunnerInstallsNoMoreButKeepsPlaying();
@@ -1156,6 +1157,23 @@ void TestRunners::meshShaderFamilies()
     QCOMPARE(rec(Runners::kVendorIntel, QStringLiteral("Intel Iris Xe Graphics"), 6), QString());
 }
 
+void TestRunners::reportedMeshShaderSupport()
+{
+    const auto lite = [](const QString& id) { return id == QLatin1String("victory-lite"); };
+    const auto pick = [&lite](const QString& name, std::optional<bool> support) {
+        return Runners::recommend(Runners::kVendorAmd, name, 4 * kGb, 16 * kGb, lite,
+                                  {26100, GpuUploadHeaps::Unknown, support}).runnerId;
+    };
+
+    // A mobile suffix confuses the name check. A driver answer wins in both directions.
+    const QString mobile = QStringLiteral("AMD Radeon RX 6500M");
+    const QString desktop = QStringLiteral("AMD Radeon RX 6600");
+    QCOMPARE(pick(mobile, true), QStringLiteral("victory-lite"));
+    QVERIFY(pick(desktop, false).isEmpty());
+    QVERIFY(pick(mobile, std::nullopt).isEmpty());
+    QCOMPARE(pick(desktop, std::nullopt), QStringLiteral("victory-lite"));
+}
+
 // A game runs with what it chose while that names a runner, else the default. A choice that names no
 // runner any more (the XSEmu Cores 0.3.0 offered, or a runner the catalog dropped) is passed over, never
 // rewritten: the default takes its place, then the first installed runner, then none, and the stored
@@ -1676,6 +1694,10 @@ void TestRunners::sandbarRecommendation()
     QVERIFY(picked.reason.contains(QStringLiteral("SandBar continues the TrustNo1 NVIDIA fork")));
     QVERIFY(!picked.reason.contains(QStringLiteral("not recommended")));
     QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, {26100, H::Supported}).runnerId, QStringLiteral("sandbar"));
+
+    // The vendor pick checks mesh support independently of upload heaps.
+    QCOMPARE(Runners::recommend(Runners::kVendorNvidia, rtx4080, vram(16), 32 * kGb, all, {26100, H::Supported, false}).runnerId,
+             QStringLiteral("darner"));
 
     const RunnerSpec* sb = Runners::find(QStringLiteral("sandbar"));
     // an older Windows, an RTX 20 card, or Direct3D 12 saying no: Darner, with the disclaimer as the reason
