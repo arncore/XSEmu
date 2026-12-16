@@ -7887,6 +7887,53 @@ mod graphics {
         crate::xs::entry::tests::assert_no_debug_errors();
     }
 
+    /// `RSSetShadingRateImage` sets the console's image on the host where the host reads one with the console's 8 by 8
+    /// tile at tier 2, carried with the list's state; elsewhere it is logged once and every pixel shaded. A null image
+    /// clears it, and a texture that isn't `R8_UINT` fails by name.
+    #[test]
+    fn a_shading_rate_image_is_set_where_the_host_reads_the_consoles_tile() {
+        use super::resources::{DIRECT, committed, run, target};
+        use crate::xs::com::E_NOTIMPL;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT;
+        const SITE: &str = "ID3D12GraphicsCommandList::RSSetShadingRateImage";
+        let Some(d) = title_device() else { return };
+        let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, Flags: D3D12_RESOURCE_FLAG_NONE, ..target(16) };
+        let image = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &desc, 0x100_0000);
+        let wrong = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(16), 0);
+        let host = super::host_resource(&image);
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live host resource and an out pointer.
+        unsafe { host.GetDevice(&mut device) }.unwrap();
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: a live device and the feature's own structure.
+        unsafe { device.unwrap().CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32) }.unwrap();
+        let reads = o.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_2.0 && o.ShadingRateImageTileSize == 8;
+        println!(
+            "host: tier {}, tile {}: the image is {}",
+            o.VariableShadingRateTier.0,
+            o.ShadingRateImageTileSize,
+            if reads { "set" } else { "dropped" }
+        );
+        let (dropped, refused) = (crate::xs::failures::count_here(SITE, E_NOTIMPL), crate::xs::failures::count_here(SITE, E_INVALIDARG));
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let set: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "RSSetShadingRateImage");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            // SAFETY (all below): the method's shape, on the test's textures.
+            unsafe { set(raw, image.as_raw()) };
+            assert_eq!(list.inner.rec().shading_image_now().as_ref(), reads.then_some(&host));
+            assert_eq!(crate::xs::failures::count_here(SITE, E_NOTIMPL), dropped + u64::from(!reads), "dropped by name");
+            unsafe { set(raw, wrong.as_raw()) };
+            assert_eq!(crate::xs::failures::count_here(SITE, E_INVALIDARG), refused + 1, "not R8_UINT");
+            assert_eq!(list.inner.rec().shading_image_now().as_ref(), reads.then_some(&host), "a refused image changes nothing");
+            unsafe { set(raw, std::ptr::null_mut()) };
+            assert_eq!(list.inner.rec().shading_image_now(), None);
+        });
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// `ClearState` puts the list's state back to its defaults and keeps the work recorded before it: a copy on each
     /// side of it lands. A pointer that isn't one of the Core's pipelines fails by name and clears nothing.
     #[test]

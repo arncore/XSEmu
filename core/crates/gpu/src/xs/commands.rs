@@ -1352,6 +1352,37 @@ unsafe extern "system" fn rs_set_shading_rate(p: *mut Com<GraphicsList>, rate: u
     rec(p).set_shading_rate((D3D12_SHADING_RATE(rate as i32), c.map(|c| D3D12_SHADING_RATE_COMBINER(c as i32))));
 }
 
+/// `RSSetShadingRateImage(image)`: the console's per-tile shading rates, an `R8_UINT` 2D texture of D3D12's rates,
+/// one texel per 8 by 8 pixels. Set on the host where it reads such an image with that tile (tier 2); elsewhere every
+/// pixel is shaded at the base rate, which costs only time, and logged once. A null image clears it; anything but an
+/// `R8_UINT` 2D texture fails by name.
+unsafe extern "system" fn rs_set_shading_rate_image(p: *mut Com<GraphicsList>, image: *mut c_void) {
+    const SITE: &str = "ID3D12GraphicsCommandList::RSSetShadingRateImage";
+    let host = if image.is_null() {
+        None
+    } else {
+        let Some(r) = resource(image) else {
+            failures::failed(E_INVALIDARG, SITE, || format!("{image:?} isn't one of the Core's resources"));
+            return;
+        };
+        if r.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || r.desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT
+        {
+            failures::failed(E_INVALIDARG, SITE, || {
+                format!("the texture at {:#x}: {:?}, {:?}", r.address, r.desc.Dimension, r.desc.Format)
+            });
+            return;
+        }
+        Some(r.host().clone())
+    };
+    let wanted = host.is_some();
+    if !rec(p).set_shading_rate_image(host) && wanted {
+        failures::failed(E_NOTIMPL, SITE, || {
+            format!("the host has no tier 2 shading rate image with {0}x{0} tiles: every pixel is shaded", super::list::SHADING_RATE_TILE)
+        });
+    }
+}
+
 /// `RSSetShadingRateX(settings)`: the console's own shading-rate controls. Every pixel is shaded,
 /// which costs only time.
 unsafe extern "system" fn rs_set_shading_rate_x(_: *mut Com<GraphicsList>, _settings: *const c_void) {}
@@ -1646,6 +1677,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("DiscardResource", discard_resource as *const () as usize),
         ("RSSetShadingRate", rs_set_shading_rate as *const () as usize),
         ("RSSetShadingRateX", rs_set_shading_rate_x as *const () as usize),
+        ("RSSetShadingRateImage", rs_set_shading_rate_image as *const () as usize),
         ("SetShaderScratchSpaceX", set_shader_scratch_space_x as *const () as usize),
         ("AllocateFromCommandAllocatorX", allocate_from_command_allocator_x as *const () as usize),
     ]

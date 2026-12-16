@@ -69,6 +69,8 @@ struct Recording {
     predication: Option<Predicate>,
     /// The shading rate set (`RSSetShadingRate`), carried the same way.
     shading: Option<ShadingRate>,
+    /// The host texture of the shading rate image set (`RSSetShadingRateImage`), carried the same way.
+    shading_image: Option<ID3D12Resource>,
     /// The segment's gather buffer for indirect arguments: its own, since states decay between segments.
     gather: Option<GatherRoom>,
     /// The host state each buffer the list's transitions named is left in, by its pointer and serial.
@@ -187,6 +189,7 @@ impl Recorder {
             r.draw = DrawState::default();
             r.predication = None;
             r.shading = None;
+            r.shading_image = None;
         }
         self.boundary(|_| {})
     }
@@ -219,6 +222,9 @@ impl Recorder {
         }
         if let Some(rate) = &r.shading {
             set_shading_rate(next.list(), rate);
+        }
+        if let Some(image) = &r.shading_image {
+            set_shading_rate_image(next.list(), Some(image));
         }
         r.current = Some(next);
         r.gather = None;
@@ -341,6 +347,23 @@ impl Recorder {
         if set_shading_rate(segment.list(), &rate) {
             r.shading = Some(rate);
         }
+    }
+
+    /// `RSSetShadingRateImage` on a list that's recording, where the host takes the console's image as it is: on the
+    /// segment being recorded and every one after it. Whether the host took it; where it doesn't, every pixel is shaded
+    /// at the base rate, which costs only time.
+    pub fn set_shading_rate_image(&self, image: Option<ID3D12Resource>) -> bool {
+        let mut r = self.lock();
+        let Some(segment) = r.current.as_ref() else { return false };
+        let took = set_shading_rate_image(segment.list(), image.as_ref());
+        r.shading_image = if took { image } else { None };
+        took
+    }
+
+    /// The host texture of the shading rate image the list carries.
+    #[cfg(test)]
+    pub fn shading_image_now(&self) -> Option<ID3D12Resource> {
+        self.lock().shading_image.clone()
     }
 
     /// `SetPredication` on a list that's recording: on the segment being recorded and every one
@@ -1271,12 +1294,10 @@ unsafe extern "system" fn get_type<T: List>(p: *mut Com<T>) -> u32 {
     rec(p).kind.console()
 }
 
-/// Sets `rate` on `l` when the host shades at variable rates (asked once per process); whether it
-/// did. Without the additional rates, 2x4, 4x2 and 4x4 shade at 2x2; at tier 1 the combiners pass
-/// the base rate through.
-fn set_shading_rate(l: &ID3D12GraphicsCommandList, rate: &ShadingRate) -> bool {
+/// The host's variable-rate shading, asked once per process; none at no tier.
+fn shading_caps(l: &ID3D12GraphicsCommandList) -> Option<&'static D3D12_FEATURE_DATA_D3D12_OPTIONS6> {
     static CAPS: OnceLock<Option<D3D12_FEATURE_DATA_D3D12_OPTIONS6>> = OnceLock::new();
-    let caps = CAPS.get_or_init(|| {
+    CAPS.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a valid list and out pointer.
@@ -1284,8 +1305,31 @@ fn set_shading_rate(l: &ID3D12GraphicsCommandList, rate: &ShadingRate) -> bool {
         // SAFETY: a valid device and the feature's own structure.
         unsafe { device?.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32) }.ok()?;
         (o.VariableShadingRateTier.0 >= D3D12_VARIABLE_SHADING_RATE_TIER_1.0).then_some(o)
-    });
-    let Some(caps) = caps else { return false };
+    })
+    .as_ref()
+}
+
+/// The console's shading rate image covers 8 by 8 pixels a texel (RDNA 2's tile).
+pub const SHADING_RATE_TILE: u32 = 8;
+
+/// Sets `image` (none clears it) as `l`'s shading rate image where the host reads one with the console's tile, at tier
+/// 2; whether it did. The image's texels are D3D12's shading rates, as the console's are.
+fn set_shading_rate_image(l: &ID3D12GraphicsCommandList, image: Option<&ID3D12Resource>) -> bool {
+    let Some(caps) = shading_caps(l) else { return false };
+    if caps.VariableShadingRateTier.0 < D3D12_VARIABLE_SHADING_RATE_TIER_2.0 || caps.ShadingRateImageTileSize != SHADING_RATE_TILE {
+        return false;
+    }
+    let Ok(l5) = l.cast::<ID3D12GraphicsCommandList5>() else { return false };
+    // SAFETY: a recording host list and a live texture or none.
+    unsafe { l5.RSSetShadingRateImage(image) };
+    true
+}
+
+/// Sets `rate` on `l` when the host shades at variable rates (asked once per process); whether it
+/// did. Without the additional rates, 2x4, 4x2 and 4x4 shade at 2x2; at tier 1 the combiners pass
+/// the base rate through.
+fn set_shading_rate(l: &ID3D12GraphicsCommandList, rate: &ShadingRate) -> bool {
+    let Some(caps) = shading_caps(l) else { return false };
     let Ok(l5) = l.cast::<ID3D12GraphicsCommandList5>() else { return false };
     let base = match rate.0 {
         D3D12_SHADING_RATE_2X4 | D3D12_SHADING_RATE_4X2 | D3D12_SHADING_RATE_4X4 if !caps.AdditionalShadingRatesSupported.as_bool() => {
