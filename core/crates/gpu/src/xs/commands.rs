@@ -1311,6 +1311,48 @@ unsafe extern "system" fn resolve_subresource(
     rec(p).record(|l| unsafe { l.ResolveSubresource(d.host(), dst_sub, s.host(), src_sub, format) });
 }
 
+/// `ResolveSubresourceRegion(dst, dst subresource, x, y, src, src subresource, area, format, mode)`: the PC's call on
+/// `ID3D12GraphicsCommandList1`, with the same modes. A null area resolves the whole subresource. The sampler-feedback
+/// modes need feedback maps, which the Core doesn't make, so they are failed and logged.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn resolve_subresource_region(
+    p: *mut Com<GraphicsList>,
+    dst: *mut c_void,
+    dst_sub: u32,
+    x: u32,
+    y: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    area: *mut RECT,
+    format: u32,
+    mode: D3D12_RESOLVE_MODE,
+) {
+    const SITE: &str = "ID3D12GraphicsCommandList::ResolveSubresourceRegion";
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
+    let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
+    if !(D3D12_RESOLVE_MODE_DECOMPRESS.0..=D3D12_RESOLVE_MODE_AVERAGE.0).contains(&mode.0) {
+        failures::failed(E_NOTIMPL, SITE, || format!("resolve mode {}", mode.0));
+        return;
+    }
+    if stored_apart(SITE, d, s) {
+        return;
+    }
+    let stored = super::resource::rendered_as(&d.desc).and_then(|_| crate::formats::dxgi::rendered_as(format));
+    let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(stored.unwrap_or(format) as i32);
+    // SAFETY: the title's area, or null, read now: the host list copies it when it records.
+    let area = unsafe { area.as_ref() }.copied();
+    rec(p).record(|l| match l.cast::<ID3D12GraphicsCommandList1>() {
+        // SAFETY: live host textures, and the area copied above.
+        Ok(l1) => unsafe {
+            let area = area.as_ref().map_or(std::ptr::null_mut(), |r| std::ptr::from_ref(r).cast_mut());
+            l1.ResolveSubresourceRegion(d.host(), dst_sub, x, y, s.host(), src_sub, Some(area), format, mode);
+        },
+        Err(e) => {
+            failures::failed(e.code().0, SITE, || "the host list has no ID3D12GraphicsCommandList1".into());
+        }
+    });
+}
+
 /// `DiscardResource(resource, region)`: the region's layout is the PC's. A buffer that is part of its chunk's buffer
 /// keeps its bytes, which a discard allows: the chunk's other bytes aren't the title's to discard.
 unsafe extern "system" fn discard_resource(p: *mut Com<GraphicsList>, res: *mut c_void, region: *const D3D12_DISCARD_REGION) {
@@ -1368,6 +1410,7 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("FillMemoryWith64BitValueX", fill64 as *const () as usize),
         ("FillMemoryWith128BitValueX", fill128 as *const () as usize),
         ("ResolveSubresource", resolve_subresource as *const () as usize),
+        ("ResolveSubresourceRegion", resolve_subresource_region as *const () as usize),
         ("DiscardResource", discard_resource as *const () as usize),
         ("RSSetShadingRate", rs_set_shading_rate as *const () as usize),
         ("RSSetShadingRateX", rs_set_shading_rate_x as *const () as usize),
