@@ -8546,6 +8546,87 @@ mod page_pools {
         *device(&d).remap.lock().unwrap() = xsemu_memory::pages::remap;
     }
 
+    /// `CopyTiles` on both list kinds: a reserved buffer's tiles are its own bytes, so a copy of unmapped tiles fails by
+    /// name and records nothing, as do a texture's tiles, a direction that isn't exactly one, and a region past the
+    /// linear buffer.
+    #[test]
+    fn copy_tiles_names_what_it_cannot_copy() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        const SITE: &str = "ID3D12GraphicsCommandList::CopyTiles";
+        let Some(d) = super::super::entry::tests::private_device() else { return };
+        type Reserved = unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const crate::xs::abi::Guid,
+            *mut *mut c_void,
+        ) -> Hresult;
+        let make: Reserved = call(d.as_raw(), "CreateReservedResource");
+        let reserved = |desc: D3D12_RESOURCE_DESC| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: CreateReservedResource's shape.
+            take(unsafe { make(d.as_raw(), &desc, 0, std::ptr::null(), &crate::xs::abi::IID_RESOURCE, &mut out) }, out)
+        };
+        let tiled = reserved(resources::buffer(4 * PAGE));
+        let texture = reserved(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(266),
+            ..Default::default()
+        });
+        let linear = resources::committed(&d, D3D12_HEAP_TYPE_DEFAULT, &resources::buffer(2 * PAGE), 0);
+        type CopyTiles = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D3D12_TILED_RESOURCE_COORDINATE,
+            *const D3D12_TILE_REGION_SIZE,
+            *mut c_void,
+            u64,
+            u32,
+        );
+        let start = D3D12_TILED_RESOURCE_COORDINATE { X: 1, ..Default::default() };
+        let two = D3D12_TILE_REGION_SIZE { NumTiles: 2, ..Default::default() };
+        for kind in [0u32, 16] {
+            let a = super::allocator(&d, kind);
+            let l = super::list(&d, kind, &a);
+            let copy: CopyTiles = call(l.as_raw(), "CopyTiles");
+            let count = |hr| crate::xs::failures::count_here(SITE, hr);
+            let (notimpl, invalid) = (count(E_NOTIMPL), count(E_INVALIDARG));
+            // SAFETY (all below): CopyTiles' shape, on the test's objects.
+            unsafe {
+                copy(l.as_raw(), tiled.as_raw(), &start, &two, linear.as_raw(), 0, 1);
+                assert_eq!(count(E_NOTIMPL), notimpl + 1, "list {kind}: tiles with no page mapped");
+                copy(l.as_raw(), texture.as_raw(), &Default::default(), &two, linear.as_raw(), 0, 2);
+                assert_eq!(count(E_NOTIMPL), notimpl + 2, "list {kind}: a texture's tiles");
+                copy(l.as_raw(), tiled.as_raw(), &start, &two, linear.as_raw(), 0, 3);
+                copy(l.as_raw(), tiled.as_raw(), &start, &two, linear.as_raw(), 0, 4);
+                assert_eq!(count(E_INVALIDARG), invalid + 2, "list {kind}: both directions, then neither");
+                copy(l.as_raw(), tiled.as_raw(), &start, &two, linear.as_raw(), PAGE, 2);
+                copy(
+                    l.as_raw(),
+                    tiled.as_raw(),
+                    &start,
+                    &D3D12_TILE_REGION_SIZE { NumTiles: 4, ..Default::default() },
+                    linear.as_raw(),
+                    0,
+                    2,
+                );
+                assert_eq!(count(E_INVALIDARG), invalid + 4, "list {kind}: past the linear buffer, then past the tiles");
+            }
+            let close: unsafe extern "system" fn(*mut c_void) -> Hresult = call(l.as_raw(), "Close");
+            // SAFETY: Close's shape.
+            assert_eq!(unsafe { close(l.as_raw()) }, S_OK);
+        }
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// Under `gpu.queued_remaps` a remap returns once queued, so the title can open a wait before it from the CPU after
     /// the call, and it is applied before the queue's next signal.
     #[test]

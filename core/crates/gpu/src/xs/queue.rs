@@ -711,7 +711,7 @@ fn apply_remaps(q: &Queue, site: &'static str, remaps: Vec<Remap>) -> Hresult {
 
 /// A reserved resource's tiles as pages: each tile's byte offset from the resource's address. A buffer's tile N is
 /// the 64 KiB page N; a texture's is the page of its console layout that holds the tile (`xg_layout::Tiling`).
-struct Tiles<'a> {
+pub(super) struct Tiles<'a> {
     resource: &'a super::resource::Resource,
     texture: Option<crate::formats::xg_layout::Tiling>,
     /// Tiles in all.
@@ -720,7 +720,7 @@ struct Tiles<'a> {
 
 impl<'a> Tiles<'a> {
     /// `r`'s tiles; none for a resource that isn't reserved or a texture whose layout has no page tiles, with why.
-    fn of(r: &'a super::resource::Resource) -> Result<Self, (Hresult, String)> {
+    pub(super) fn of(r: &'a super::resource::Resource) -> Result<Self, (Hresult, String)> {
         let Some(reserved) = r.reserved_bytes() else {
             return Err((E_INVALIDARG, format!("resource at {:#x} isn't a reserved resource", r.address)));
         };
@@ -735,9 +735,14 @@ impl<'a> Tiles<'a> {
         Ok(Tiles { resource: r, texture: Some(tiling), count })
     }
 
+    /// Whether the resource is a texture, whose tiles are pages of its console layout.
+    pub(super) fn is_texture(&self) -> bool {
+        self.texture.is_some()
+    }
+
     /// The tiles one region names, in order: from `start` (null: the first), `size` tiles (null: one, or every tile
     /// when `whole`), a box of them across, down and deep, or that many in the resource's tile order.
-    fn region(
+    pub(super) fn region(
         &self,
         start: Option<D3D12_TILED_RESOURCE_COORDINATE>,
         size: Option<D3D12_TILE_REGION_SIZE>,
