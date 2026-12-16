@@ -639,6 +639,121 @@ unsafe extern "system" fn copy_buffer_region<T: List>(
     rec(p).probe("CopyBufferRegion");
 }
 
+/// `AtomicCopyBufferUINT(dst, dst offset, src, src offset, dependencies, resources, ranges)` and its 64-bit twin:
+/// the PC's on `ID3D12GraphicsCommandList1`, on the host buffers the title's bytes are in. The dependent resources are
+/// passed as their host resources, with the title's ranges. A word that isn't in one host buffer on either side, or a
+/// dependency that isn't one of the Core's resources, fails by name and copies nothing.
+#[allow(clippy::too_many_arguments)]
+fn atomic_copy(
+    p: *mut Com<GraphicsList>,
+    site: &'static str,
+    width: u64,
+    dst: *mut c_void,
+    dst_offset: u64,
+    src: *mut c_void,
+    src_offset: u64,
+    dependencies: u32,
+    resources: *const *mut c_void,
+    ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+) {
+    let _cpu = crate::cpu_times::time(crate::cpu_times::Call::Copy);
+    let (Some(d), Some(s)) = (resource(dst), resource(src)) else { return };
+    let one = |r: &Resource, at: u64| match r.pieces(at, width).as_slice() {
+        [(h, off, n)] if *n == width => Some((h.clone(), *off)),
+        _ => None,
+    };
+    let (Some((d_host, d_at)), Some((s_host, s_at))) = (one(d, dst_offset), one(s, src_offset)) else {
+        failures::failed(E_NOTIMPL, site, || {
+            format!("a word across host buffers: to {:#x}+{dst_offset:#x}, from {:#x}+{src_offset:#x}", d.address, s.address)
+        });
+        return;
+    };
+    let n = dependencies as usize;
+    let titled: &[*mut c_void] = if n == 0 || resources.is_null() {
+        &[]
+    } else {
+        // SAFETY: the title's `dependencies` resource pointers.
+        unsafe { std::slice::from_raw_parts(resources, n) }
+    };
+    let ranges: Vec<D3D12_SUBRESOURCE_RANGE_UINT64> = if titled.is_empty() || ranges.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title's `dependencies` ranges.
+        unsafe { std::slice::from_raw_parts(ranges, n) }.to_vec()
+    };
+    let Some(hosts) = titled.iter().map(|&r| resource(r).map(|r| r.host().clone())).collect::<Option<Vec<_>>>() else {
+        failures::failed(E_INVALIDARG, site, || format!("{n} dependent resources, not all the Core's"));
+        return;
+    };
+    if hosts.len() != ranges.len() {
+        failures::failed(E_INVALIDARG, site, || format!("{n} dependent resources without their ranges"));
+        return;
+    }
+    rec(p).record_as(super::call_times::Kind::Copy, |l| match l.cast::<ID3D12GraphicsCommandList1>() {
+        Ok(l1) => {
+            let deps: Vec<Option<ID3D12Resource>> = hosts.iter().cloned().map(Some).collect();
+            let (deps, ranges) = if deps.is_empty() { (None, None) } else { (Some(deps.as_ptr()), Some(ranges.as_ptr())) };
+            // SAFETY: live host buffers, and the dependencies and ranges above, `n` of each.
+            unsafe {
+                if width == 4 {
+                    l1.AtomicCopyBufferUINT(
+                        &d_host,
+                        d_at,
+                        &s_host,
+                        s_at,
+                        hosts.len() as u32,
+                        deps.unwrap_or(std::ptr::null()),
+                        ranges.unwrap_or(std::ptr::null()),
+                    );
+                } else {
+                    l1.AtomicCopyBufferUINT64(
+                        &d_host,
+                        d_at,
+                        &s_host,
+                        s_at,
+                        hosts.len() as u32,
+                        deps.unwrap_or(std::ptr::null()),
+                        ranges.unwrap_or(std::ptr::null()),
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            failures::failed(e.code().0, site, || "the host list has no ID3D12GraphicsCommandList1".into());
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn atomic_copy32(
+    p: *mut Com<GraphicsList>,
+    dst: *mut c_void,
+    dst_offset: u64,
+    src: *mut c_void,
+    src_offset: u64,
+    dependencies: u32,
+    resources: *const *mut c_void,
+    ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+) {
+    const SITE: &str = "ID3D12GraphicsCommandList::AtomicCopyBufferUINT";
+    atomic_copy(p, SITE, 4, dst, dst_offset, src, src_offset, dependencies, resources, ranges);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn atomic_copy64(
+    p: *mut Com<GraphicsList>,
+    dst: *mut c_void,
+    dst_offset: u64,
+    src: *mut c_void,
+    src_offset: u64,
+    dependencies: u32,
+    resources: *const *mut c_void,
+    ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+) {
+    const SITE: &str = "ID3D12GraphicsCommandList::AtomicCopyBufferUINT64";
+    atomic_copy(p, SITE, 8, dst, dst_offset, src, src_offset, dependencies, resources, ranges);
+}
+
 /// The console's copy location: the PC's layout, its resource the console's object.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1442,6 +1557,8 @@ pub fn graphics() -> Vec<(&'static str, usize)> {
         ("FillMemoryWith128BitValueX", fill128 as *const () as usize),
         ("ResolveSubresource", resolve_subresource as *const () as usize),
         ("ResolveSubresourceRegion", resolve_subresource_region as *const () as usize),
+        ("AtomicCopyBufferUINT", atomic_copy32 as *const () as usize),
+        ("AtomicCopyBufferUINT64", atomic_copy64 as *const () as usize),
         ("DiscardResource", discard_resource as *const () as usize),
         ("RSSetShadingRate", rs_set_shading_rate as *const () as usize),
         ("RSSetShadingRateX", rs_set_shading_rate_x as *const () as usize),
