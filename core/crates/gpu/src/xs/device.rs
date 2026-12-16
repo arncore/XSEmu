@@ -389,6 +389,8 @@ impl Class for Device {
             ("CreateHeap1", create_heap1 as *const () as usize),
             ("CreatePlacedResource", create_placed as *const () as usize),
             ("CreatePlacedResource1", create_placed1 as *const () as usize),
+            ("CreateReservedResource", create_reserved as *const () as usize),
+            ("CreateReservedResource1", create_reserved1 as *const () as usize),
             ("CreateQueryHeap", create_query_heap as *const () as usize),
             ("CreateCommandSignature", create_command_signature as *const () as usize),
             ("CreateCommittedResource3", create_committed3 as *const () as usize),
@@ -1716,6 +1718,65 @@ unsafe extern "system" fn create_placed1(
             out
         )
     })
+}
+
+/// `CreateReservedResource(desc, state, clear, iid, out)`: the resource gets address space of its own, 64 KiB pages
+/// with nothing mapped, the size `GetResourceAllocationInfo` gives it; the queue's `UpdateTileMappings` maps heap pages
+/// into it.
+unsafe extern "system" fn create_reserved(
+    p: This,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    #[allow(clippy::redundant_closure_call)]
+    let hr: Hresult = (move || -> Hresult {
+        // SAFETY: the title's description, or null.
+        let Some(desc) = (unsafe { desc.as_ref() }) else { return E_INVALIDARG };
+        let bytes = allocation(p, desc).0;
+        let Some(reservation) = xsemu_memory::pages::reserve(bytes, Owner::TitleGraphics) else {
+            eprintln!("xsemu-core: d3d12_xs: no address space for a reserved resource of {bytes:#x} bytes");
+            return E_OUTOFMEMORY;
+        };
+        // SAFETY: the title's clear value, or null.
+        let clear = unsafe { clear.as_ref() };
+        let _placing = super::resource::placing();
+        hand_resource(Resource::reserved_at(me(p), reservation, *desc, state, clear), iid, out)
+    })();
+    // SAFETY: the title's inputs, read only to describe a failure.
+    super::failures::failed(hr, "ID3D12Device::CreateReservedResource", || {
+        format!(
+            "p = {:?}, desc = {:?}, state = {:?}, clear = {:?}, iid = {:?}, out = {:?}",
+            p,
+            (!desc.is_null()).then(|| unsafe { desc.read_unaligned() }),
+            state,
+            clear,
+            (!iid.is_null()).then(|| unsafe { iid.read_unaligned() }),
+            out
+        )
+    })
+}
+
+/// `CreateReservedResource1(desc, state, clear, protected session, iid, out)`: [`create_reserved`] without a
+/// protected session, which the Core has none of.
+unsafe extern "system" fn create_reserved1(
+    p: This,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: u32,
+    clear: *const D3D12_CLEAR_VALUE,
+    session: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Hresult {
+    if !session.is_null() {
+        return super::failures::failed(E_INVALIDARG, "ID3D12Device::CreateReservedResource1", || {
+            format!("protected session {session:?}: the Core makes none")
+        });
+    }
+    // SAFETY: the same arguments without the session.
+    unsafe { create_reserved(p, desc, state, clear, iid, out) }
 }
 
 unsafe extern "system" fn create_query_heap(

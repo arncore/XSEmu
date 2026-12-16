@@ -45,6 +45,7 @@ pub fn install(binder: Binder) -> Result<&'static Title, String> {
     let mut fresh = Some(Title { binder, exe: OnceLock::new(), lock: LoadLock::default(), started: Mutex::default() });
     let title = TITLE.get_or_init(|| fresh.take().expect("taken once"));
     xsemu_memory::pages::install(crate::xmem::remap);
+    xsemu_memory::pages::install_reserver(crate::xmem::reserver());
     xsemu_memory::title_alloc::install(crate::xmem::title_alloc_hooks());
     xsemu_telemetry::thread::name_places(place);
     if fresh.is_some() { Err("a title is already installed".into()) } else { Ok(title) }

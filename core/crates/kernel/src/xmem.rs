@@ -697,6 +697,22 @@ pub fn title_alloc_hooks() -> xsemu_memory::title_alloc::Hooks {
     }
 }
 
+/// The GPU's reserved resources' address space (`CreateReservedResource`): a graphics reservation of 64 KiB pages with
+/// nothing committed, so a queue's tile mappings can remap pages into it, released whole.
+pub fn reserver() -> xsemu_memory::pages::Reserver {
+    xsemu_memory::pages::Reserver {
+        reserve: |len| {
+            // Read-write for the CPU and the GPU, as the console's d3d12 reserves it.
+            const RW_GPU_RW: u32 = 0x04 | 0x2000;
+            let kind = MEM_RESERVE.0 | crate::xalloc::MEM_64K_PAGES;
+            virtual_alloc(0, len, kind, crate::xalloc::XMEM_GRAPHICS, RW_GPU_RW, 0, None)
+        },
+        release: |base| {
+            virtual_free(base as *mut c_void, 0, MEM_RELEASE.0);
+        },
+    }
+}
+
 /// The address space each memory type's internal heap reserves.
 const POOL_SIZE: u64 = 1 << 30;
 

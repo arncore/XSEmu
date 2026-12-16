@@ -12,7 +12,8 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAGS, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL,
-    D3D12_FENCE_FLAG_NONE, ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE, ID3D12CommandList,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -539,6 +540,8 @@ impl Class for Queue {
             ("KickoffX", kickoff as *const () as usize),
             ("PresentX", present_x as *const () as usize),
             ("CopyPageMappingsX", copy_page_mappings as *const () as usize),
+            ("UpdateTileMappings", update_tile_mappings as *const () as usize),
+            ("CopyTileMappings", copy_tile_mappings as *const () as usize),
             ("ClearPageMappingsX", clear_page_mappings as *const () as usize),
             ("CopyPageMappingsBatchX", copy_page_mappings_batch as *const () as usize),
             ("GetDesc", get_desc as *const () as usize),
@@ -668,6 +671,12 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
         Ok(r) => r,
         Err(why) => return fail(E_INVALIDARG, format!("pool {pool:#x} of {pool_pages} pages: {why:?}")),
     };
+    apply_remaps(q, site, remaps)
+}
+
+/// Applies `remaps` as [`remap`] does, once the queue's work before them is done.
+fn apply_remaps(q: &Queue, site: &'static str, remaps: Vec<Remap>) -> Hresult {
+    let fail = |hr: Hresult, why: String| failures::failed(hr, site, || why);
     if remaps.is_empty() {
         return S_OK;
     }
@@ -698,6 +707,157 @@ fn remap(q: &Queue, site: &'static str, batches: &[(u64, Vec<Range>)], pool: u64
         Remapped::Refused(RemapError::Unavailable) => fail(E_NOTIMPL, format!("{}", RemapError::Unavailable)),
         Remapped::Refused(e) => fail(E_FAIL, format!("the memory model refused the remap: {e}")),
     }
+}
+
+/// `UpdateTileMappings(resource, regions, starts, sizes, heap, ranges, flags, heap offsets, tile counts, flags)`: the
+/// resource's tiles listed by its regions, in order, get the heap's tiles its ranges list, in order, through the
+/// page remaps the page pools use: a reserved resource's tile is the 64 KiB page at its address plus 64 KiB per tile.
+/// Buffers only for now: a texture's tile coordinates need its console tile layout, so a texture fails by name.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn update_tile_mappings(
+    p: This,
+    resource: *mut c_void,
+    region_count: u32,
+    starts: *const D3D12_TILED_RESOURCE_COORDINATE,
+    sizes: *const D3D12_TILE_REGION_SIZE,
+    heap: *mut c_void,
+    range_count: u32,
+    range_flags: *const u32,
+    heap_starts: *const u32,
+    range_tiles: *const u32,
+    _flags: u32,
+) -> Hresult {
+    const SITE: &str = "ID3D12CommandQueue::UpdateTileMappings";
+    let _scope = owner_scope(Owner::GpuObjects);
+    let fail = |hr: Hresult, why: String| failures::failed(hr, SITE, || why);
+    // SAFETY: the title's resource pointer.
+    let Some(r) = (unsafe { downcast::<super::resource::Resource>(resource) }) else {
+        return fail(E_INVALIDARG, format!("resource {resource:?} isn't one of the Core's"));
+    };
+    let Some(reserved) = r.inner.reserved_bytes() else {
+        return fail(E_INVALIDARG, format!("resource at {:#x} isn't a reserved resource", r.inner.address));
+    };
+    if r.inner.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return fail(E_NOTIMPL, format!("a texture at {:#x}: its tiles need its console tile layout", r.inner.address));
+    }
+    let resource_tiles = reserved / PAGE;
+    // SAFETY: the title's arrays of `region_count` and `range_count` entries, each one null or that long.
+    let read = |at: *const u32, n: u32| {
+        (!at.is_null()).then(|| (0..n as usize).map(|i| unsafe { at.add(i).read_unaligned() }).collect::<Vec<_>>())
+    };
+    let mut tiles: Vec<u64> = Vec::new();
+    for i in 0..region_count as usize {
+        // SAFETY: as above.
+        let start = (!starts.is_null()).then(|| unsafe { starts.add(i).read_unaligned() });
+        // SAFETY: as above.
+        let size = (!sizes.is_null()).then(|| unsafe { sizes.add(i).read_unaligned() });
+        let first = u64::from(start.map_or(0, |c| c.X));
+        let count = match size {
+            Some(s) if s.UseBox.as_bool() => u64::from(s.Width),
+            Some(s) => u64::from(s.NumTiles),
+            None if starts.is_null() && region_count == 1 => resource_tiles,
+            None => 1,
+        };
+        if first.checked_add(count).is_none_or(|end| end > resource_tiles) {
+            return fail(E_INVALIDARG, format!("region {i}: tiles {first}+{count} past the resource's {resource_tiles}"));
+        }
+        tiles.extend(first..first + count);
+    }
+    // SAFETY: the title's heap pointer, or null for ranges that map no heap tiles.
+    let heap = unsafe { downcast::<super::pageables::Heap>(heap) };
+    let flags = read(range_flags, range_count);
+    let offsets = read(heap_starts, range_count);
+    let counts = read(range_tiles, range_count);
+    const NULL: u32 = 1;
+    const SKIP: u32 = 2;
+    const REUSE_SINGLE_TILE: u32 = 4;
+    let mut remaps: Vec<Remap> = Vec::new();
+    let mut next = 0usize;
+    for k in 0..range_count as usize {
+        let flag = flags.as_ref().map_or(0, |f| f[k]);
+        let n = counts.as_ref().map_or(tiles.len() - next, |c| c[k] as usize);
+        let Some(run) = tiles.get(next..next + n) else {
+            return fail(E_INVALIDARG, format!("range {k}: {n} tiles past the regions' {}", tiles.len()));
+        };
+        next += n;
+        if flag & SKIP != 0 {
+            continue;
+        }
+        let source = |j: u64| -> Result<pages::Source, String> {
+            if flag & NULL != 0 {
+                return Ok(pages::Source::Nothing);
+            }
+            let (Some(h), Some(o)) = (heap, offsets.as_ref()) else {
+                return Err(format!("range {k} maps heap tiles with no heap or offsets"));
+            };
+            let single = flag & REUSE_SINGLE_TILE != 0;
+            let tile = u64::from(o[k]) + if single { 0 } else { j };
+            let at = h.inner.address(tile * PAGE, PAGE).ok_or_else(|| format!("range {k}: heap tile {tile} past its heap"))?;
+            Ok(if single { pages::Source::Repeat(at) } else { pages::Source::Run(at) })
+        };
+        for (j, &t) in run.iter().enumerate() {
+            let from = match source(j as u64) {
+                Ok(f) => f,
+                Err(why) => return fail(E_INVALIDARG, why),
+            };
+            let at = r.inner.address + t * PAGE;
+            match remaps.last_mut() {
+                Some(last) if last.at + last.pages * PAGE == at && continues(last, from) => last.pages += 1,
+                _ => remaps.push(Remap { at, pages: 1, from }),
+            }
+        }
+    }
+    apply_remaps(this(p), SITE, remaps)
+}
+
+/// Whether one more page from `from` runs on from `last`: the next page of a run, the same repeated page, or no page.
+fn continues(last: &Remap, from: pages::Source) -> bool {
+    match (last.from, from) {
+        (pages::Source::Run(a), pages::Source::Run(b)) => b == a + last.pages * PAGE,
+        (pages::Source::Repeat(a), pages::Source::Repeat(b)) => a == b,
+        (pages::Source::Nothing, pages::Source::Nothing) => true,
+        _ => false,
+    }
+}
+
+/// `CopyTileMappings(dst, dst start, src, src start, size, flags)`: the destination's tiles get the pages the source's
+/// tiles have. Buffers only for now, as [`update_tile_mappings`].
+unsafe extern "system" fn copy_tile_mappings(
+    p: This,
+    dst: *mut c_void,
+    dst_start: *const D3D12_TILED_RESOURCE_COORDINATE,
+    src: *mut c_void,
+    src_start: *const D3D12_TILED_RESOURCE_COORDINATE,
+    size: *const D3D12_TILE_REGION_SIZE,
+    _flags: u32,
+) -> Hresult {
+    const SITE: &str = "ID3D12CommandQueue::CopyTileMappings";
+    let _scope = owner_scope(Owner::GpuObjects);
+    let fail = |hr: Hresult, why: String| failures::failed(hr, SITE, || why);
+    // SAFETY: the title's resource pointers.
+    let (Some(d), Some(s)) = (unsafe { downcast::<super::resource::Resource>(dst) }, unsafe { downcast::<super::resource::Resource>(src) })
+    else {
+        return fail(E_INVALIDARG, format!("{dst:?} or {src:?} isn't one of the Core's resources"));
+    };
+    let (Some(d_bytes), Some(s_bytes)) = (d.inner.reserved_bytes(), s.inner.reserved_bytes()) else {
+        return fail(E_INVALIDARG, "both must be reserved resources".into());
+    };
+    if [&d, &s].iter().any(|r| r.inner.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return fail(E_NOTIMPL, "a texture: its tiles need its console tile layout".into());
+    }
+    // SAFETY: the title's coordinates and size, or null.
+    let (ds, ss, size) = unsafe { (dst_start.as_ref(), src_start.as_ref(), size.as_ref()) };
+    let (Some(ds), Some(ss), Some(size)) = (ds, ss, size) else { return fail(E_INVALIDARG, "a null coordinate or size".into()) };
+    let n = u64::from(if size.UseBox.as_bool() { size.Width } else { size.NumTiles });
+    let (dt, st) = (u64::from(ds.X), u64::from(ss.X));
+    if dt + n > d_bytes / PAGE || st + n > s_bytes / PAGE {
+        return fail(E_INVALIDARG, format!("{n} tiles from {st} to {dt}: past a resource"));
+    }
+    if n == 0 {
+        return S_OK;
+    }
+    let remap = Remap { at: d.inner.address + dt * PAGE, pages: n, from: pages::Source::Run(s.inner.address + st * PAGE) };
+    apply_remaps(this(p), SITE, vec![remap])
 }
 
 /// The title's `count` ranges at `ranges`.
