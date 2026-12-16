@@ -3031,19 +3031,6 @@ mod resources {
         // SAFETY: SetFrameIntervalX's shape: 30 Hz, one interval to the screen.
         assert_eq!(unsafe { set(d.as_raw(), std::ptr::null_mut(), 33_333, 1, 0) }, crate::xs::com::S_FALSE);
         let wait: WaitFrame = call(d.as_raw(), "WaitFrameEventX");
-        let mut tokens = Vec::new();
-        let mut times = Vec::new();
-        for _ in 0..5 {
-            let mut token = 0u64;
-            // SAFETY: WaitFrameEventX's shape: the origin, one second at most.
-            assert_eq!(unsafe { wait(d.as_raw(), 0, 1000, std::ptr::null(), 0, &mut token) }, S_OK);
-            tokens.push(token);
-            times.push(std::time::Instant::now());
-        }
-        assert!(tokens.windows(2).all(|w| w[1] > w[0]), "a new token each origin: {tokens:?}");
-        let mean = times[4].duration_since(times[1]).as_secs_f64() / 3.0 * 1000.0;
-        assert!((25.0..45.0).contains(&mean), "origins {mean:.1} ms apart at 30 Hz");
-        let token = *tokens.last().unwrap();
 
         let rt = committed(&d, D3D12_HEAP_TYPE_DEFAULT, &target(64), 0x4);
         let (_heap, rtv) = rtv_heap(&d);
@@ -3059,6 +3046,23 @@ mod resources {
         transition(&l, &rt, 0x4, STATE_PRESENT);
         assert_eq!(close(&l), S_OK);
         execute(&q, &[&l]);
+
+        // The token is taken last, just before PresentX: the pacer keeps statistics for its last
+        // HISTORY frames only (about half a second at 30 Hz), and the setup above can take longer
+        // than that on a loaded machine, which would age the frame out before the test asks.
+        let mut tokens = Vec::new();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut token = 0u64;
+            // SAFETY: WaitFrameEventX's shape: the origin, one second at most.
+            assert_eq!(unsafe { wait(d.as_raw(), 0, 1000, std::ptr::null(), 0, &mut token) }, S_OK);
+            tokens.push(token);
+            times.push(std::time::Instant::now());
+        }
+        assert!(tokens.windows(2).all(|w| w[1] > w[0]), "a new token each origin: {tokens:?}");
+        let mean = times[4].duration_since(times[1]).as_secs_f64() / 3.0 * 1000.0;
+        assert!((25.0..45.0).contains(&mean), "origins {mean:.1} ms apart at 30 Hz");
+        let token = *tokens.last().unwrap();
         let resources = [rt.as_raw()];
         let plane = PlaneParams {
             token,
@@ -4523,7 +4527,22 @@ mod device_family {
             return;
         };
         assert_eq!(into, 0x100);
-        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x1_8000), Some(region.base()));
+        // Any release in the process (another test's, run in parallel) makes the open chunks answer
+        // nothing until they are asked again, as a title's own release would. So each answer is
+        // checked only when no release came between the open that confirmed the chunk and the
+        // answer; otherwise the chunk is asked again.
+        let holding_after_open = |at: u64| {
+            for _ in 0..100 {
+                let before = xsemu_memory::releases();
+                dev.chunks.open(&dev.gpu.device, &dev.bindless, at, 8).unwrap();
+                let holding = dev.chunks.allocation_holding(region.base() + 0x1_8000);
+                if xsemu_memory::releases() == before {
+                    return holding;
+                }
+            }
+            panic!("releases elsewhere never paused long enough to ask");
+        };
+        assert_eq!(holding_after_open(region.base() + 0x100), Some(region.base()));
         let (again, at) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x1_8000, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&chunk, &again), "the same chunk");
         assert_eq!(at, 0x1_8000);
@@ -4532,7 +4551,7 @@ mod device_family {
         assert_eq!(dev.chunks.allocation_holding(region.base() + 0x100), None, "after a release, until asked again");
         let (third, _) = dev.chunks.open(&dev.gpu.device, &dev.bindless, region.base() + 0x100, 8).unwrap();
         assert!(std::sync::Arc::ptr_eq(&chunk, &third), "still the same allocation");
-        assert_eq!(dev.chunks.allocation_holding(region.base() + 0x1_8000), Some(region.base()));
+        assert_eq!(holding_after_open(region.base() + 0x100), Some(region.base()));
         drop((chunk, again, third));
         assert_eq!(dev.chunks.allocation_holding(region.base()), None, "a closed chunk");
     }
