@@ -7692,6 +7692,50 @@ mod graphics {
         });
     }
 
+    /// `ClearState` puts the list's state back to its defaults and keeps the work recorded before it: a copy on each
+    /// side of it lands. A pointer that isn't one of the Core's pipelines fails by name and clears nothing.
+    #[test]
+    fn clear_state_resets_the_state_and_keeps_the_work() {
+        use super::resources::{DIRECT, buffer, committed, map, run};
+        let Some(d) = title_device() else { return };
+        let src = committed(&d, D3D12_HEAP_TYPE_UPLOAD, &buffer(256), 0xac3);
+        let back = committed(&d, D3D12_HEAP_TYPE_READBACK, &buffer(256), 0x400);
+        // SAFETY: a mapped upload buffer of 256 bytes.
+        unsafe { std::slice::from_raw_parts_mut(map(&src).cast::<u32>(), 64) }.iter_mut().enumerate().for_each(|(k, w)| *w = k as u32 + 1);
+        const SITE: &str = "command list::ClearState";
+        let refused = crate::xs::failures::count_here(SITE, E_INVALIDARG);
+        run(&d, DIRECT, |l| {
+            let raw = l.as_raw();
+            let clear_state: unsafe extern "system" fn(*mut c_void, *mut c_void) = call(raw, "ClearState");
+            let stencil: unsafe extern "system" fn(*mut c_void, u32) = call(raw, "OMSetStencilRef");
+            let bounds: unsafe extern "system" fn(*mut c_void, f32, f32) = call(raw, "OMSetDepthBounds");
+            let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *mut c_void, u64, u64) = call(raw, "CopyBufferRegion");
+            use crate::xs::list::List;
+            // SAFETY: the test's graphics list.
+            let list = unsafe { &*raw.cast::<crate::xs::com::Com<crate::xs::list::GraphicsList>>() };
+            // SAFETY: the methods' shapes, on the test's buffers.
+            unsafe {
+                stencil(raw, 9);
+                bounds(raw, 0.25, 0.5);
+                copy(raw, back.as_raw(), 0, src.as_raw(), 0, 128);
+                clear_state(raw, src.as_raw());
+            }
+            let kept = list.inner.rec().draw_state_now();
+            assert_eq!((kept.stencil_ref, kept.depth_bounds), (9, Some([0.25, 0.5])), "a resource isn't a pipeline");
+            // SAFETY: as above.
+            unsafe { clear_state(raw, std::ptr::null_mut()) };
+            let cleared = list.inner.rec().draw_state_now();
+            assert_eq!((cleared.stencil_ref, cleared.depth_bounds), (0, None), "back to the defaults");
+            // SAFETY: as above.
+            unsafe { copy(raw, back.as_raw(), 128, src.as_raw(), 128, 128) };
+        });
+        assert!(crate::xs::failures::count_here(SITE, E_INVALIDARG) > refused, "the resource fails by name");
+        // SAFETY: a mapped readback buffer of 256 bytes the GPU is done with.
+        let got = unsafe { std::slice::from_raw_parts(map(&back).cast::<u32>(), 64) };
+        assert!(got.iter().enumerate().all(|(k, &w)| w == k as u32 + 1), "both copies landed: {got:?}");
+        crate::xs::entry::tests::assert_no_debug_errors();
+    }
+
     /// The PC's `OMSetDepthBounds` sets the same range as the console's `OMSetDepthBoundsX`, and
     /// `OMSetFrontAndBackStencilRef` keeps the back faces' reference apart only while it differs
     /// from the front's; a later `OMSetStencilRef` sets both again.
